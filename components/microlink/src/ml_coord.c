@@ -1079,7 +1079,8 @@ static void add_hostinfo(microlink_t *ml, cJSON *root) {
 
     cJSON *netinfo = cJSON_CreateObject();
     if (netinfo) {
-        cJSON_AddNumberToObject(netinfo, "PreferredDERP", ML_DERP_REGION);
+        cJSON_AddNumberToObject(netinfo, "PreferredDERP",
+                                ml->derp_measured_region ? ml->derp_measured_region : ML_DERP_REGION);
         if (ml->stun_nat_checked) {
             cJSON_AddBoolToObject(netinfo, "MappingVariesByDestIP", ml->nat_mapping_varies);
         }
@@ -1985,7 +1986,28 @@ static void parse_self_node_from_map(microlink_t *ml, cJSON *map_json) {
  * and the streaming_map_fetch path (extracted from do_fetch_peers). */
 static void parse_derp_map_from_map(microlink_t *ml, cJSON *map_json) {
     cJSON *derp_map = cJSON_GetObjectItem(map_json, "DERPMap");
-    if (!derp_map) return;
+    if (derp_map) ml_derp_map_parse(ml, derp_map);
+}
+
+/* After every self-node update: the measured region stays our home. The
+ * control plane learns it with the next endpoint update and may name another
+ * one until then. */
+static void keep_measured_region(microlink_t *ml) {
+    if (ml->derp_measured_region) ml->derp_home_region = ml->derp_measured_region;
+}
+
+/* CONFIG_ML_DERP_REGION=0: measure once, before the first DERP connection */
+static void measure_home_region(microlink_t *ml) {
+    if (ML_DERP_REGION != 0 || ml->derp_measured_region || ml->derp_region_count == 0) return;
+    ml->derp_measured_region = ml_netcheck_nearest(ml);
+    if (ml->derp_measured_region) {
+        keep_measured_region(ml);
+        ml->stun_primary_ip = 0;    /* use this region's STUN server, too */
+        ml_stun_resolve_servers(ml);
+    }
+}
+
+void ml_derp_map_parse(microlink_t *ml, const cJSON *derp_map) {
     cJSON *regions = cJSON_GetObjectItem(derp_map, "Regions");
     if (!regions) return;
 
@@ -2002,6 +2024,10 @@ static void parse_derp_map_from_map(microlink_t *ml, cJSON *map_json) {
         cJSON *rcode = cJSON_GetObjectItem(region_obj, "RegionCode");
         if (rcode && rcode->valuestring) {
             strncpy(r->code, rcode->valuestring, sizeof(r->code) - 1);
+        }
+        cJSON *rname = cJSON_GetObjectItem(region_obj, "RegionName");
+        if (rname && rname->valuestring) {
+            strlcpy(r->name, rname->valuestring, sizeof(r->name));
         }
 
         cJSON *avoid = cJSON_GetObjectItem(region_obj, "Avoid");
@@ -2374,6 +2400,7 @@ static int do_fetch_peers(microlink_t *ml, ml_noise_state_t *noise) {
 
     /* Extract self-node info */
     parse_self_node_from_map(ml, map_json);
+    keep_measured_region(ml);
 
     /* Parse peers */
     parse_peers_from_map_response(ml, map_json);
@@ -2873,6 +2900,7 @@ static int do_read_initial_netmap(microlink_t *ml, ml_noise_state_t *noise) {
      * reliably parsed here). */
     log_map_health(map_json);
     parse_self_node_from_map(ml, map_json);
+    keep_measured_region(ml);
     parse_peers_from_map_response(ml, map_json);
     ml_filter_update_from_map(map_json);
     ml_wg_mgr_wake(ml);
@@ -3245,6 +3273,7 @@ void ml_coord_task(void *arg) {
                 }
             }
 
+            measure_home_region(ml);
             xEventGroupSetBits(ml->events, ML_EVT_COORD_REGISTERED);
 
             /* Signal DERP I/O task to connect (connection now owned by I/O task) */

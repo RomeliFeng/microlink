@@ -65,8 +65,8 @@ control plane over TLS (PR #22).
   reports `AUTH_FAILED`); disable key expiry for it in the admin console.
 - No Tailscale SSH, Taildrop, MagicDNS server or HTTPS certificates.
   (`microlink_resolve()` looks a peer name up in the local peer list.)
-- The DERP home region is set by hand (`CONFIG_ML_DERP_REGION`, default 9 = Dallas); there is
-  no latency-based region selection.
+- The DERP home region is set by hand by default (`CONFIG_ML_DERP_REGION`, 9 = Dallas). Set it to
+  0 to measure all regions at startup and take the fastest one.
 - Peer table size is `CONFIG_ML_MAX_PEERS` (default 16, max 64; above 16, also raise
   `CONFIG_WIREGUARD_MAX_PEERS` to at least the same value). On a larger tailnet, extra peers
   are not tracked; use the priority peer or the allowlist to make sure the ones you need are.
@@ -552,6 +552,38 @@ espkvm (ESP-IDF 6), MedAouadhi and TimelyToga.
 [fugo101/microlink](https://github.com/fugo101/microlink) is a fork of
 [CamM2325/microlink](https://github.com/CamM2325/microlink). It tracks
 upstream and carries a small set of fork-only fixes and APIs on top.
+
+### Tailcat: remote access without an account
+
+`tailcat.h` is a second entry point next to `microlink.h`. The device makes an address
+(`tc...`); whoever has it reaches the chosen TCP ports of the device with Tailscale's open-source
+tool [tailcat](https://github.com/tailscale/tailcat). No tailnet, control server or login.
+
+```c
+#include "tailcat.h"
+
+tailcat_config_t config = { .ports = { 443 } };
+tailcat_new_identity(&config.identity);     // or the saved one: the address stays the same
+tailcat_t *tc = tailcat_start(&config);
+
+tailcat_status_t status;
+tailcat_get_status(tc, &status);            // status.address, once status.region is chosen
+```
+
+On the computer: `tailcat forward tc... 8443:443`, then open `https://127.0.0.1:8443`.
+
+- The identity holds private keys and the relay's region. The application stores it, and decides how
+  long the access lasts; `tailcat_stop()` and a new identity make the old address worthless.
+- Both entry points share the transport (DERP, DISCO/STUN, WireGuard). One of them runs at a time.
+- The relay is the one that answers first. Tailcat's public relays are rate-limited; a list of your
+  own relays can be given in `relay_map_url` (the tool needs an address with these relays then,
+  which this component does not write yet).
+- Up to 4 clients, IPv6 inside the tunnel (`CONFIG_LWIP_IPV6`), direct paths over IPv4.
+- Tested with tailcat v0.8.0. Its wire format is not declared stable.
+
+The transport is in `ml_wg_mgr.c`, `ml_derp.c` and `ml_stun.c` as before; tailcat adds
+`ml_tailcat.c` (task and API), `ml_tailcat_wire.c` (address and greeting, host-tested) and
+`ml_netcheck.c` (nearest relay).
 
 ### What the fork carries
 

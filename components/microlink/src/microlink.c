@@ -8,6 +8,7 @@
 
 #include "microlink_internal.h"
 #include "ml_filter.h"
+#include "ml_tailcat.h"
 #include "ml_at_validate.h"
 #include "esp_log.h"
 #include "esp_random.h"
@@ -16,6 +17,10 @@
 #include "esp_wifi.h"
 #include "esp_netif.h"
 #include "esp_heap_caps.h"
+#if CONFIG_ML_TASK_STACKS_IN_PSRAM
+#include "freertos/idf_additions.h"
+#endif
+#include "mbedtls/platform_util.h"
 #include "nvs_flash.h"
 #include "nvs.h"
 #include "cJSON.h"
@@ -280,7 +285,11 @@ void ml_task_exit(microlink_t *ml, uint32_t task_bit) {
         /* From here on ml may be freed by another task at any moment. */
         __atomic_fetch_and(&ml->tasks_alive, ~task_bit, __ATOMIC_RELEASE);
     }
+#if CONFIG_ML_TASK_STACKS_IN_PSRAM
+    vTaskDeleteWithCaps(NULL);
+#else
     vTaskDelete(NULL);
+#endif
     for (;;) { vTaskDelay(portMAX_DELAY); }  /* not reached */
 }
 
@@ -368,7 +377,7 @@ static void ml_release_run_resources(microlink_t *ml) {
     ml->peer_count = 0;
     /* Back to the persisted VPN IP (0 if none) rather than 0: the next
      * registration may omit Node.Addresses again (see issue #72). */
-    ml->vpn_ip = load_vpn_ip_nvs();
+    ml->vpn_ip = ml->tailcat ? 0 : load_vpn_ip_nvs();
     ml->derp.connected = false;
     ml->disco_local_port = 0;
     ml->stun_public_ip = 0;
@@ -401,6 +410,18 @@ static void ml_release(microlink_t *ml) {
     if (ml->wg_wake)           { vSemaphoreDelete(ml->wg_wake);       ml->wg_wake = NULL; }
     if (ml->derp_wake_fd >= 0) { close(ml->derp_wake_fd);             ml->derp_wake_fd = -1; }
     if (ml->events)            { vEventGroupDelete(ml->events);       ml->events = NULL; }
+
+    /* It outlives the connections on purpose (resumption), not the context */
+    if (ml->derp.have_saved_session) {
+        mbedtls_ssl_session_free(&ml->derp.saved_session);
+        ml->derp.have_saved_session = false;
+    }
+
+    if (ml->tailcat) {
+        mbedtls_platform_zeroize(ml->tailcat, sizeof(*ml->tailcat));
+        free(ml->tailcat);
+        ml->tailcat = NULL;
+    }
 
     /* Clear keys from memory */
     memset(ml->machine_private_key, 0, 32);
@@ -461,6 +482,75 @@ static bool ml_called_from_worker(const microlink_t *ml) {
     TaskHandle_t self = xTaskGetCurrentTaskHandle();
     return self == ml->net_io_task || self == ml->derp_tx_task ||
            self == ml->coord_task || self == ml->wg_mgr_task;
+}
+
+/* ============================================================================
+ * Creating a context: what both entry points need
+ * ========================================================================== */
+
+/* Before any error path, so ml_release() never closes fd 0. */
+static void ml_no_sockets_yet(microlink_t *ml) {
+    ml->state = ML_STATE_IDLE;
+    ml->coord_sock = -1;
+    ml->disco_sock4 = -1;
+    ml->disco_sock6 = -1;
+    ml->stun_sock = -1;
+    ml->stun_sock6 = -1;
+    ml->derp.sockfd = -1;
+    ml->derp_wake_fd = -1;   /* created by the DERP task (eventfd) */
+}
+
+static bool ml_create_queues(microlink_t *ml) {
+    ml->events = xEventGroupCreate();
+    ml->derp_tx_queue = xQueueCreate(ML_DERP_TX_QUEUE_DEPTH, sizeof(ml_derp_tx_item_t));
+    ml->disco_rx_queue = xQueueCreate(ML_DISCO_RX_QUEUE_DEPTH, sizeof(ml_rx_packet_t));
+    ml->wg_rx_queue = xQueueCreate(ML_WG_RX_QUEUE_DEPTH, sizeof(ml_rx_packet_t));
+    ml->stun_rx_queue = xQueueCreate(ML_STUN_RX_QUEUE_DEPTH, sizeof(ml_rx_packet_t));
+    ml->coord_cmd_queue = xQueueCreate(ML_COORD_CMD_QUEUE_DEPTH, sizeof(ml_coord_cmd_t));
+    ml->peer_update_queue = xQueueCreate(ML_PEER_UPDATE_QUEUE_DEPTH, sizeof(ml_peer_update_t *));
+    ml->wg_wake = xSemaphoreCreateBinary();
+    if (!ml->events || !ml->derp_tx_queue || !ml->disco_rx_queue || !ml->wg_rx_queue ||
+        !ml->stun_rx_queue || !ml->coord_cmd_queue || !ml->peer_update_queue ||
+        !ml->wg_wake) {
+        ESP_LOGE(TAG, "Failed to create queues");
+        return false;
+    }
+    return true;
+}
+
+microlink_t *ml_context_create_tailcat(struct ml_tailcat *tailcat) {
+    ml_reap_orphans();
+    portENTER_CRITICAL(&s_orphan_mux);
+    bool taken = s_live_contexts > 0;
+    if (!taken) s_live_contexts++;
+    portEXIT_CRITICAL(&s_orphan_mux);
+    if (taken) {
+        ESP_LOGE(TAG, "Another instance exists");
+        return NULL;
+    }
+    microlink_t *ml = ml_psram_calloc(1, sizeof(microlink_t));
+    if (!ml) {
+        portENTER_CRITICAL(&s_orphan_mux);
+        s_live_contexts--;
+        portEXIT_CRITICAL(&s_orphan_mux);
+        return NULL;
+    }
+    ml_no_sockets_yet(ml);
+    ml->t_disco_heartbeat_ms = ML_DISCO_HEARTBEAT_MS;
+    ml->t_stun_interval_ms = ML_STUN_RESTUN_INTERVAL_MS;
+    ml->config.max_peers = ML_MAX_PEERS;
+    const tailcat_identity_t *id = &tailcat->config.identity;
+    memcpy(ml->wg_private_key, id->node_key, 32);
+    x25519_base(ml->wg_public_key, ml->wg_private_key, 1);
+    memcpy(ml->disco_private_key, id->disco_key, 32);
+    x25519_base(ml->disco_public_key, ml->disco_private_key, 1);
+    if (!ml_create_queues(ml)) {
+        ml_release(ml);
+        return NULL;
+    }
+    ml_wg_ts_nvs_init(ml);
+    ml->tailcat = tailcat;      /* from here on ml_release() frees it */
+    return ml;
 }
 
 /* ============================================================================
@@ -573,15 +663,7 @@ microlink_t *microlink_init(const microlink_config_t *config) {
         ESP_LOGI(TAG, "Advertising route %s", cidr);
     }
 
-    ml->state = ML_STATE_IDLE;
-    ml->coord_sock = -1;
-    ml->disco_sock4 = -1;
-    ml->disco_sock6 = -1;
-    ml->stun_sock = -1;
-    ml->stun_sock6 = -1;
-    ml->derp.sockfd = -1;
-    ml->derp_wake_fd = -1;   /* created by the DERP task (eventfd); before any
-                              * error path, so ml_release() never closes fd 0 */
+    ml_no_sockets_yet(ml);
 
     /* Resolve timing (0 = use defaults from #defines) */
     ml->t_disco_heartbeat_ms = ml->config.disco_heartbeat_ms ? ml->config.disco_heartbeat_ms : ML_DISCO_HEARTBEAT_MS;
@@ -674,27 +756,7 @@ microlink_t *microlink_init(const microlink_config_t *config) {
         }
     }
 
-    /* Create event group */
-    ml->events = xEventGroupCreate();
-    if (!ml->events) {
-        ESP_LOGE(TAG, "Failed to create event group");
-        ml_release(ml);
-        return NULL;
-    }
-
-    /* Create queues */
-    ml->derp_tx_queue = xQueueCreate(ML_DERP_TX_QUEUE_DEPTH, sizeof(ml_derp_tx_item_t));
-    ml->disco_rx_queue = xQueueCreate(ML_DISCO_RX_QUEUE_DEPTH, sizeof(ml_rx_packet_t));
-    ml->wg_rx_queue = xQueueCreate(ML_WG_RX_QUEUE_DEPTH, sizeof(ml_rx_packet_t));
-    ml->stun_rx_queue = xQueueCreate(ML_STUN_RX_QUEUE_DEPTH, sizeof(ml_rx_packet_t));
-    ml->coord_cmd_queue = xQueueCreate(ML_COORD_CMD_QUEUE_DEPTH, sizeof(ml_coord_cmd_t));
-    ml->peer_update_queue = xQueueCreate(ML_PEER_UPDATE_QUEUE_DEPTH, sizeof(ml_peer_update_t *));
-    ml->wg_wake = xSemaphoreCreateBinary();
-
-    if (!ml->derp_tx_queue || !ml->disco_rx_queue || !ml->wg_rx_queue ||
-        !ml->stun_rx_queue || !ml->coord_cmd_queue || !ml->peer_update_queue ||
-        !ml->wg_wake) {
-        ESP_LOGE(TAG, "Failed to create queues");
+    if (!ml_create_queues(ml)) {
         ml_release(ml);
         return NULL;
     }
@@ -796,7 +858,7 @@ skip_bsd_socket:
      * clear the bit again. If a create fails, no task exists to clear that
      * bit, so it is cleared here and the tasks already running are joined
      * by microlink_stop(). */
-    static const struct {
+    const struct {
         TaskFunction_t fn;
         const char *name;
         uint32_t stack;
@@ -806,15 +868,22 @@ skip_bsd_socket:
     } tasks[] = {
         { ml_net_io_task,  "ml_net_io",  ML_TASK_NET_IO_STACK,  ML_TASK_NET_IO_PRIO,  ML_TASK_NET_IO_CORE,  ML_TASK_BIT_NET_IO },
         { ml_derp_tx_task, "ml_derp_tx", ML_TASK_DERP_TX_STACK, ML_TASK_DERP_TX_PRIO, ML_TASK_DERP_TX_CORE, ML_TASK_BIT_DERP_TX },
-        { ml_coord_task,   "ml_coord",   ML_TASK_COORD_STACK,   ML_TASK_COORD_PRIO,   ML_TASK_COORD_CORE,   ML_TASK_BIT_COORD },
+        { ml->tailcat ? ml_tailcat_task : ml_coord_task, "ml_coord",   ML_TASK_COORD_STACK,   ML_TASK_COORD_PRIO,   ML_TASK_COORD_CORE,   ML_TASK_BIT_COORD },
         { ml_wg_mgr_task,  "ml_wg_mgr",  ML_TASK_WG_MGR_STACK,  ML_TASK_WG_MGR_PRIO,  ML_TASK_WG_MGR_CORE,  ML_TASK_BIT_WG_MGR },
     };
     TaskHandle_t *handles[] = { &ml->net_io_task, &ml->derp_tx_task, &ml->coord_task, &ml->wg_mgr_task };
 
     for (size_t i = 0; i < sizeof(tasks) / sizeof(tasks[0]); i++) {
         __atomic_fetch_or(&ml->tasks_alive, tasks[i].bit, __ATOMIC_RELEASE);
-        if (xTaskCreatePinnedToCore(tasks[i].fn, tasks[i].name, tasks[i].stack, ml,
-                                    tasks[i].prio, handles[i], tasks[i].core) != pdPASS) {
+#if CONFIG_ML_TASK_STACKS_IN_PSRAM
+        BaseType_t created = xTaskCreatePinnedToCoreWithCaps(tasks[i].fn, tasks[i].name, tasks[i].stack, ml,
+                                                             tasks[i].prio, handles[i], tasks[i].core,
+                                                             MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+#else
+        BaseType_t created = xTaskCreatePinnedToCore(tasks[i].fn, tasks[i].name, tasks[i].stack, ml,
+                                                     tasks[i].prio, handles[i], tasks[i].core);
+#endif
+        if (created != pdPASS) {
             __atomic_fetch_and(&ml->tasks_alive, ~tasks[i].bit, __ATOMIC_RELEASE);
             *handles[i] = NULL;
             ESP_LOGE(TAG, "Failed to create %s task (free internal=%u psram=%u); rolling back",

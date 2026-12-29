@@ -33,6 +33,7 @@
 #endif
 #include "arch/sys_arch.h" /* sys_thread_tcpip() - detects whether we're already on tcpip_thread */
 #include "nacl_box.h"
+#include "ml_tailcat.h"
 #include "wireguardif.h"
 #include "wireguard.h"
 #include "wireguard-filter.h"
@@ -109,6 +110,13 @@ typedef struct {
 #define MAX_PENDING_PROBES ((ML_MAX_PEERS * 4) > 64 ? (ML_MAX_PEERS * 4) : 64)
 static disco_probe_t pending_probes[MAX_PENDING_PROBES];
 static uint32_t s_disco_round;
+
+/* Zero: a tailcat client that has come back after our restart and is only
+ * known by its node key so far (tailcat_recall). */
+static bool disco_key_known(const ml_peer_t *p) {
+    static const uint8_t NONE[32];
+    return memcmp(p->disco_key, NONE, 32) != 0;
+}
 
 static uint32_t disco_new_round(void) {
     if (++s_disco_round == 0) s_disco_round = 1;
@@ -425,6 +433,7 @@ typedef struct {
     bool napt;          /* subnet router: masquerade forwarded traffic */
     bool napt_failed;
     bool ip6;           /* exit node: tailnet IPv6 address + NAT66 */
+    bool own_ip6;       /* tailcat: our only address inside the tunnel */
     uint8_t ip6addr[16];
 } wg_netif_up_ctx_t;
 
@@ -440,6 +449,18 @@ static void wg_netif_bring_up_in_tcpip(void *arg) {
     ctx->netif->state = NULL;
     netif_set_up(ctx->netif);
     netif_set_link_up(ctx->netif);
+#if LWIP_IPV6
+    if (ctx->own_ip6) {
+#if LWIP_ND6_ALLOW_RA_UPDATES
+        ctx->netif->mtu6 = ctx->netif->mtu;     /* what netif_add() would do */
+#endif
+        ip6_addr_t a;
+        memset(&a, 0, sizeof(a));
+        memcpy(a.addr, ctx->ip6addr, 16);
+        netif_ip6_addr_set(ctx->netif, 0, &a);
+        ctx->netif->ip6_addr_state[0] = IP6_ADDR_PREFERRED;     /* nobody to ask whether it is taken */
+    }
+#endif
     ctx->netif->state = wg_state;
 #if IP_NAPT
     /* lwIP translates forwarded packets whose *input* netif has NAPT on:
@@ -678,6 +699,12 @@ static bool wg_filter_rx_cb(void *ctx, const uint8_t *pkt, size_t len) {
     return ml_filter_check_inbound(pkt, len, (uint32_t)ml_get_time_ms());
 }
 
+/* Tailcat: the clients reach the chosen ports, and nothing else of the device. */
+static bool tailcat_filter_rx_cb(void *ctx, const uint8_t *pkt, size_t len) {
+    const microlink_t *ml = (const microlink_t *)ctx;
+    return ml_tailcat_packet_allowed(pkt, len, ml->tailcat->config.ports, TAILCAT_MAX_PORTS);
+}
+
 static void wg_filter_tx_cb(void *ctx, const uint8_t *pkt, size_t len) {
     (void)ctx;
     ml_filter_note_outbound(pkt, len, (uint32_t)ml_get_time_ms());
@@ -714,7 +741,9 @@ static esp_err_t wg_init_interface(microlink_t *ml) {
     }
 
     /* Set IP addresses: our VPN IP (or temporary until we get one) */
-    if (ml->vpn_ip != 0) {
+    if (ml->tailcat) {
+        /* IPv6 only: without an IPv4 address lwIP routes no IPv4 here */
+    } else if (ml->vpn_ip != 0) {
         uint8_t a = (ml->vpn_ip >> 24) & 0xFF;
         uint8_t b = (ml->vpn_ip >> 16) & 0xFF;
         uint8_t c = (ml->vpn_ip >> 8) & 0xFF;
@@ -723,7 +752,7 @@ static esp_err_t wg_init_interface(microlink_t *ml) {
     } else {
         IP4_ADDR(&netif->ip_addr.u_addr.ip4, 100, 64, 0, 1);  /* temp */
     }
-    IP4_ADDR(&netif->netmask.u_addr.ip4, 255, 192, 0, 0);     /* /10 */
+    if (!ml->tailcat) IP4_ADDR(&netif->netmask.u_addr.ip4, 255, 192, 0, 0);     /* /10 */
     IP4_ADDR(&netif->gw.u_addr.ip4, 0, 0, 0, 0);
 
     /* Use tcpip_input so decrypted packets are posted to the TCPIP thread.
@@ -737,6 +766,10 @@ static esp_err_t wg_init_interface(microlink_t *ml) {
     {
         wg_netif_up_ctx_t ctx = { .netif = netif, .done = xSemaphoreCreateBinary(),
                                   .napt = ml->route_count > 0, .napt_failed = false };
+        if (ml->tailcat) {
+            ctx.own_ip6 = true;
+            memcpy(ctx.ip6addr, ml->tailcat->ip6, 16);
+        }
 #ifdef CONFIG_ML_ROUTER_IPV6
         if (v6fwd_active(ml)) {
             ctx.ip6 = true;
@@ -810,6 +843,7 @@ static esp_err_t wg_init_interface(microlink_t *ml) {
      * hook is needed even when ACL enforcement is off. */
     wireguardif_set_ip_filter(netif, wg_filter_rx_cb, wg_filter_tx_cb, ml);
 #endif
+    if (ml->tailcat) wireguardif_set_ip_filter(netif, tailcat_filter_rx_cb, NULL, ml);
     wireguardif_set_udp_output(netif, wg_udp_output_cb, ml);
     wireguardif_set_udp_output_pbuf(netif, wg_udp_output_pbuf_cb, ml);
 
@@ -1202,6 +1236,16 @@ static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
         uint8_t ip_d = p->vpn_ip & 0xFF;
         IP4_ADDR(&wg_peer.allowed_ip.u_addr.ip4, ip_a, ip_b, ip_c, ip_d);
         IP4_ADDR(&wg_peer.allowed_mask.u_addr.ip4, 255, 255, 255, 255);
+        if (ml->tailcat) {
+            /* A tailcat client has only an IPv6 address */
+            memset(&wg_peer.allowed_ip, 0, sizeof(wg_peer.allowed_ip));
+            memset(&wg_peer.allowed_mask, 0, sizeof(wg_peer.allowed_mask));
+            IP_SET_TYPE_VAL(wg_peer.allowed_ip, IPADDR_TYPE_V6);
+            IP_SET_TYPE_VAL(wg_peer.allowed_mask, IPADDR_TYPE_V6);
+            memcpy(ip_2_ip6(&wg_peer.allowed_ip)->addr, p->vpn_ip6, 16);
+            memset(ip_2_ip6(&wg_peer.allowed_mask)->addr, 0xFF, 16);
+            wg_peer.preshared_key = ml->tailcat->config.identity.shared_key;
+        }
 
         /* Leave the endpoint BLANK: data output goes via DERP until DISCO
          * validates a direct path (Tailscale semantics). Pre-installing
@@ -1218,7 +1262,8 @@ static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
         ip_addr_set_any(false, &wg_peer.endpoint_ip);
         wg_peer.endport_port = 0;
 
-        wg_peer.keep_alive = 25;
+        /* Tailcat: the client keeps the session up as long as it wants one */
+        wg_peer.keep_alive = ml->tailcat ? 0 : 25;
 
 #ifdef CONFIG_ML_WG_TS_PERSIST
         /* Restore the greatest handshake timestamp seen from this peer, so an
@@ -1746,6 +1791,7 @@ static void disco_build_pong(microlink_t *ml, int peer_idx,
  * peer's "direct path". */
 static void disco_ping_round(microlink_t *ml, int peer_idx, bool force) {
     ml_peer_t *p = &ml->peers[peer_idx];
+    if (!disco_key_known(p)) return;
     uint64_t now = ml_get_time_ms();
 
     bool eligible[ML_MAX_ENDPOINTS] = {0};
@@ -1901,7 +1947,11 @@ static void process_disco_ping(microlink_t *ml, const ml_rx_packet_t *pkt,
     /* Build PONG */
     uint8_t pong[256];
     size_t pong_len = 0;
-    disco_build_pong(ml, peer_idx, txid, pkt->src_ip, pkt->src_port,
+    /* A ping through the relay came "from" 127.3.3.40 with the region as the
+     * port: Tailscale's way to write a relay as an address. */
+    disco_build_pong(ml, peer_idx, txid,
+                     pkt->via_derp ? 0x7F030328 : pkt->src_ip,
+                     pkt->via_derp ? ml->derp_home_region : pkt->src_port,
                      pong, &pong_len);
 
     if (pong_len == 0) return;
@@ -2198,6 +2248,91 @@ static void process_disco_pong(microlink_t *ml, const ml_rx_packet_t *pkt,
     }
 }
 
+/* ============================================================================
+ * Tailcat Clients
+ *
+ * Nobody announces them: they introduce themselves through the relay, which
+ * vouches for the node key of the sender. Being taken in gives no access yet,
+ * that takes the shared key in the WireGuard handshake.
+ * ========================================================================== */
+
+static int tailcat_take_in(microlink_t *ml, const uint8_t *node_key, const uint8_t *disco_key) {
+    static const uint8_t UNKNOWN[32];
+    int idx = find_peer_by_key(ml, node_key);
+    if (idx < 0) {
+        int active = 0, idle = -1;
+        uint32_t idle_ms = 0;
+        const int most = TAILCAT_MAX_CLIENTS < ML_MAX_PEERS ? TAILCAT_MAX_CLIENTS : ML_MAX_PEERS;
+        struct wireguard_device *dev = wg_mgr_device((struct netif *)ml->wg_netif);
+        if (!dev) return -1;
+        for (int i = 0; i < ml->peer_count; i++) {
+            const ml_peer_t *p = &ml->peers[i];
+            if (!p->active) continue;
+            active++;
+            uint32_t silent_ms = p->wg_peer_index < 0 ? UINT32_MAX
+                               : wireguard_sys_now() - dev->peers[p->wg_peer_index].last_rx;
+            if (idle < 0 || silent_ms > idle_ms) {
+                idle = i;
+                idle_ms = silent_ms;
+            }
+        }
+        if (active >= most) remove_peer_idx(ml, idle);
+    }
+    ml_peer_update_t *update = ml_psram_calloc(1, sizeof(*update));
+    if (!update) return -1;
+    update->action = ML_PEER_ADD;
+    update->key_valid = true;
+    memcpy(update->public_key, node_key, 32);
+    update->disco_valid = memcmp(disco_key, UNKNOWN, 32) != 0;
+    memcpy(update->disco_key, disco_key, 32);
+    update->has_ip6 = true;
+    ml_tailcat_ip6(node_key, update->vpn_ip6);
+    snprintf(update->hostname, sizeof(update->hostname), "client %02x%02x", node_key[0], node_key[1]);
+    update->derp_region = ml->derp_home_region;
+    idx = add_peer(ml, update);
+    free(update);
+    return idx;
+}
+
+static void tailcat_greet(microlink_t *ml, const ml_rx_packet_t *pkt) {
+    const uint8_t *node_key, *disco_key;
+    if (!ml_tailcat_read_greeting(pkt->data, pkt->len, &node_key, &disco_key) ||
+        memcmp(node_key, pkt->src_pubkey, 32) != 0) {
+        return;
+    }
+    int idx = tailcat_take_in(ml, node_key, disco_key);
+    if (idx < 0) return;
+    /* The handshake follows this answer */
+    uint8_t answer[ML_TAILCAT_GREETING_ANSWER_LEN];
+    ml_tailcat_greeting_answer(answer);
+    ml_derp_queue_send(ml, node_key, answer, sizeof(answer));
+    disco_send_call_me_maybe(ml, idx);
+}
+
+/* After our restart a client goes on without another greeting (it greets once,
+ * when it starts). Its handshake or its search for a direct path shows who it
+ * is. */
+static void tailcat_recall(microlink_t *ml, const ml_rx_packet_t *pkt) {
+    static const uint8_t UNKNOWN[32];
+    if (pkt->len == 148 && pkt->data[0] == 1 && find_peer_by_key(ml, pkt->src_pubkey) < 0) {
+        ESP_LOGI(TAG, "A client from before the restart");
+        tailcat_take_in(ml, pkt->src_pubkey, UNKNOWN);
+    }
+}
+
+/* True: the message is sealed for us, and its sender is known now. */
+static bool tailcat_recall_disco(microlink_t *ml, const ml_rx_packet_t *pkt) {
+    const uint8_t *disco_key = pkt->data + 6;
+    size_t len = pkt->len - 62;
+    uint8_t *plain = malloc(len);
+    if (!plain) return false;
+    uint8_t shared[32];
+    bool ok = nacl_box_shared_get(shared, disco_key, ml->disco_private_key) == 0 &&
+              nacl_box_open_afternm(plain, pkt->data + 62, len, pkt->data + 38, shared) == 0;
+    free(plain);
+    return ok && tailcat_take_in(ml, pkt->src_pubkey, disco_key) >= 0;
+}
+
 static void process_disco_packet(microlink_t *ml, const ml_rx_packet_t *pkt) {
     if (pkt->len < 62) return;  /* magic(6) + key(32) + nonce(24) = 62 minimum */
 
@@ -2225,6 +2360,9 @@ static void process_disco_packet(microlink_t *ml, const ml_rx_packet_t *pkt) {
      * packet (unauthenticated CPU DoS, reachable via DERP). Tailscale's
      * magicsock likewise ignores disco messages from unknown keys. */
     int sender_idx = find_peer_by_disco_key(ml, sender_disco_key);
+    if (sender_idx < 0 && ml->tailcat && pkt->via_derp && tailcat_recall_disco(ml, pkt)) {
+        sender_idx = find_peer_by_disco_key(ml, sender_disco_key);
+    }
     if (sender_idx < 0) {
         ESP_LOGD(TAG, "DISCO from unknown disco key, ignoring");
         return;
@@ -2412,6 +2550,14 @@ static void process_wg_packet(microlink_t *ml, const ml_rx_packet_t *pkt) {
         free(pkt->data);
         return;
     }
+    if (ml->tailcat && pkt->via_derp) {
+        if (ml_tailcat_is_greeting(pkt->data, pkt->len)) {
+            tailcat_greet(ml, pkt);
+            free(pkt->data);
+            return;
+        }
+        tailcat_recall(ml, pkt);
+    }
 
     /* Allocate PBUF_RAM and copy data so the pbuf OWNS its data.
      * This is required because wireguardif decrypts in-place and then
@@ -2451,6 +2597,7 @@ static void process_wg_packet(microlink_t *ml, const ml_rx_packet_t *pkt) {
 
 static void disco_send_call_me_maybe(microlink_t *ml, int peer_idx) {
     ml_peer_t *p = &ml->peers[peer_idx];
+    if (!disco_key_known(p)) return;
 
     /* Build plaintext: [type(1)][version(1)][endpoints(N * 18)] */
     uint8_t plaintext[2 + 3 * 18];  /* Up to 3 endpoints */
@@ -2621,16 +2768,23 @@ static esp_err_t wg_mgr_trigger_handshake(microlink_t *ml, uint32_t dest_vpn_ip)
  * other tasks. wg_mgr only. */
 static void wg_publish_session_state(microlink_t *ml) {
     struct netif *netif = (struct netif *)ml->wg_netif;
+    int up = 0, direct = 0;
     for (int i = 0; i < ML_MAX_PEERS; i++) {
         uint32_t up_ip = 0;
         const ml_peer_t *p = &ml->peers[i];
         if (netif && i < ml->peer_count && p->active && p->wg_peer_index >= 0 &&
             wireguardif_peer_is_up(netif, (u8_t)p->wg_peer_index, NULL, NULL) == ERR_OK) {
             up_ip = p->vpn_ip;
+            up++;
+            direct += p->has_direct_path;
         }
         if (__atomic_load_n(&ml->wg_session_up_ip[i], __ATOMIC_RELAXED) != up_ip) {
             __atomic_store_n(&ml->wg_session_up_ip[i], up_ip, __ATOMIC_RELEASE);
         }
+    }
+    if (ml->tailcat) {
+        __atomic_store_n(&ml->tailcat->clients, up, __ATOMIC_RELAXED);
+        __atomic_store_n(&ml->tailcat->direct, direct, __ATOMIC_RELAXED);
     }
 }
 

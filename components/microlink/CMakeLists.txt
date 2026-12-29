@@ -6,6 +6,9 @@ set(SRCS
     "src/ml_net_io.c"
     "src/ml_wg_mgr.c"
     "src/ml_stun.c"
+    "src/ml_netcheck.c"
+    "src/ml_tailcat.c"
+    "src/ml_tailcat_wire.c"
     "src/ml_noise.c"
     "src/ml_h2.c"
     "src/ml_udp.c"
@@ -67,6 +70,7 @@ idf_component_register(
         "src"
     REQUIRES ${REQUIRES}
     PRIV_REQUIRES
+        esp_http_client
         wireguard_lwip
 )
 

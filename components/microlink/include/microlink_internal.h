@@ -431,6 +431,7 @@ typedef struct {
 typedef struct {
     uint16_t region_id;
     char code[8];           /* e.g. "dfw", "nyc", "sfo" */
+    char name[24];          /* e.g. "Dallas" */
     ml_derp_node_t nodes[ML_MAX_DERP_NODES];
     uint8_t node_count;
     bool avoid;             /* true if region should be avoided */
@@ -641,6 +642,12 @@ struct microlink_s {
     ml_derp_region_t derp_regions[ML_MAX_DERP_REGIONS];
     uint8_t derp_region_count;
     uint16_t derp_home_region;      /* Our PreferredDERP region */
+    uint16_t derp_measured_region;  /* CONFIG_ML_DERP_REGION=0: the fastest one, once measured */
+
+    /* Set: this context serves tailcat clients instead of joining a tailnet.
+     * There is no control plane; ml_tailcat_task runs in place of the coord
+     * task and the clients introduce themselves (ml_tailcat.c). */
+    struct ml_tailcat *tailcat;
 
     /* Key expiry (parsed from MapResponse self-node) */
     int64_t key_expiry_epoch;       /* Unix epoch seconds, 0 = no expiry */
@@ -729,6 +736,11 @@ bool ml_shutdown_requested(const microlink_t *ml);
  *  this call; clearing the bit is what allows microlink_destroy() to free it. */
 void ml_task_exit(microlink_t *ml, uint32_t task_bit) __attribute__((noreturn));
 
+/** A context for ml_tailcat.c: queues and events, but nothing from NVS or
+ *  the config server. NULL when out of memory or while another context
+ *  exists. Freed by microlink_destroy(). */
+microlink_t *ml_context_create_tailcat(struct ml_tailcat *tailcat);
+
 /* ml_ota.c: firmware rollback guard (no-ops without CONFIG_ML_OTA_ROLLBACK) */
 void ml_ota_check_pending(void);   /* at start: arm the rollback timer */
 void ml_ota_confirm(void);         /* on CONNECTED: keep the new firmware */
@@ -757,6 +769,15 @@ esp_err_t ml_derp_queue_send(microlink_t *ml, const uint8_t *dest_key,
 /* ml_coord.c */
 void ml_coord_task(void *arg);
 
+struct cJSON;
+/** Takes the relays of a DERPMap ({"Regions": {...}}) into ml->derp_regions. */
+void ml_derp_map_parse(microlink_t *ml, const struct cJSON *derp_map);
+
+/* ml_netcheck.c */
+/** Region of ml->derp_regions whose STUN server answers first; takes about
+ *  2 s. 0 if none answered (UDP blocked) or there is no region. */
+uint16_t ml_netcheck_nearest(microlink_t *ml);
+
 /* ml_wg_mgr.c */
 void ml_wg_mgr_task(void *arg);
 
@@ -775,6 +796,9 @@ esp_err_t ml_wg_mgr_post_request(microlink_t *ml, int action, uint32_t vpn_ip);
 void ml_wg_mgr_update_transport(microlink_t *ml);
 
 /* ml_stun.c */
+#define ML_STUN_REQUEST_SIZE 40
+/** Writes a binding request with a new transaction ID (12 bytes). */
+size_t ml_stun_build_request(uint8_t out[ML_STUN_REQUEST_SIZE], uint8_t *txid_out);
 esp_err_t ml_stun_resolve_servers(microlink_t *ml);
 esp_err_t ml_stun_send_probe(microlink_t *ml, const char *server, uint16_t port);
 esp_err_t ml_stun_send_probe_to(microlink_t *ml, uint32_t server_ip, uint16_t port);

@@ -248,12 +248,35 @@ typedef struct {
     char name[24];          /* e.g. "Sydney" */
     bool connected;
     uint32_t latency_ms;    /* round trip over the connection, 0 = not measured yet */
+    bool measuring;         /* since microlink_measure_relays() */
 } microlink_relay_info_t;
 
 /**
  * @brief Get the relay and how far away it is
  */
 void microlink_get_relay_info(const microlink_t *ml, microlink_relay_info_t *info);
+
+/**
+ * @brief Measure all relays now instead of within the next 5 minutes, and
+ * change at once if another one is a lot faster. Only with
+ * CONFIG_ML_DERP_REGION=0. Returns immediately; needs the control connection.
+ */
+void microlink_measure_relays(microlink_t *ml);
+
+/**
+ * @brief Tell the control plane that this login is over, as "tailscale logout"
+ * does. Blocks up to 3 s. Then destroy the instance and call
+ * microlink_forget_login().
+ * @return ESP_ERR_TIMEOUT if there is no control connection
+ */
+esp_err_t microlink_log_out(microlink_t *ml);
+
+/**
+ * @brief Erase the login, with no instance running. The next one has to be
+ * logged in again. The machine key stays, so for the same account it is still
+ * the same device. microlink_factory_reset() makes it a new one.
+ */
+esp_err_t microlink_forget_login(void);
 
 /**
  * @brief Get our assigned VPN IP

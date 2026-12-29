@@ -181,7 +181,7 @@ bool microlink_has_stored_credentials(void) {
     }
     uint8_t key[32];
     size_t len = sizeof(key);
-    bool found = (nvs_get_blob(nvs, NVS_KEY_MACHINE_PRI, key, &len) == ESP_OK);
+    bool found = (nvs_get_blob(nvs, NVS_KEY_WG_PRI, key, &len) == ESP_OK);
     nvs_close(nvs);
     return found;
 }
@@ -189,6 +189,22 @@ bool microlink_has_stored_credentials(void) {
 /* ============================================================================
  * Factory Reset
  * ========================================================================== */
+
+esp_err_t microlink_forget_login(void) {
+    nvs_handle_t nvs;
+    esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &nvs);
+    if (err != ESP_OK) return err;
+    nvs_erase_key(nvs, NVS_KEY_WG_PUB);
+    err = nvs_erase_key(nvs, NVS_KEY_WG_PRI);
+    if (err == ESP_ERR_NVS_NOT_FOUND) err = ESP_OK;
+    if (err == ESP_OK) err = nvs_commit(nvs);
+    nvs_close(nvs);
+
+    ml_peer_nvs_init();
+    ml_peer_nvs_clear();
+    ml_peer_nvs_deinit();
+    return err;
+}
 
 esp_err_t microlink_factory_reset(void) {
     esp_err_t err;
@@ -1155,6 +1171,7 @@ void microlink_get_relay_info(const microlink_t *ml, microlink_relay_info_t *inf
     if (!ml) return;
     info->connected = ml->derp.connected;
     info->latency_ms = info->connected ? ml->derp.rtt_ms : 0;
+    info->measuring = ml->derp_measure_now;
     for (int i = 0; i < ml->derp_region_count && i < ML_MAX_DERP_REGIONS; i++) {
         const ml_derp_region_t *r = &ml->derp_regions[i];
         if (r->region_id == ml->derp_home_region) {
@@ -1163,6 +1180,22 @@ void microlink_get_relay_info(const microlink_t *ml, microlink_relay_info_t *inf
             break;
         }
     }
+}
+
+void microlink_measure_relays(microlink_t *ml) {
+    if (ml && ML_DERP_REGION == 0) ml->derp_measure_now = true;
+}
+
+esp_err_t microlink_log_out(microlink_t *ml) {
+    if (!ml) return ESP_ERR_INVALID_ARG;
+    ml->log_out_now = true;
+    for (int i = 0; i < 30 && ml->log_out_now; i++) vTaskDelay(pdMS_TO_TICKS(100));
+    if (ml->log_out_now) {
+        ml->log_out_now = false;
+        return ESP_ERR_TIMEOUT;
+    }
+    vTaskDelay(pdMS_TO_TICKS(500));     /* sent, before the socket is closed */
+    return ESP_OK;
 }
 
 int microlink_get_peer_count(const microlink_t *ml) {

@@ -49,6 +49,9 @@ typedef struct {
     uint16_t ports[TAILCAT_MAX_PORTS];  /* TCP ports the clients may reach, 0: unused */
     /** List of relays, NULL: tailcat's own. Not copied. */
     const char *relay_map_url;
+    /** Measure the relays although the identity has a region, and take another
+     *  one if it is a lot faster. The address changes with the region. */
+    bool measure;
 } tailcat_config_t;
 
 typedef enum {

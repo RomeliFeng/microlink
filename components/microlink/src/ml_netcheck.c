@@ -92,16 +92,21 @@ uint16_t ml_netcheck_nearest(microlink_t *ml, uint16_t current) {
     }
 
     int64_t best = INT64_MAX, current_us = INT64_MAX;
+    int answered = 0;
     for (int i = 0; i < count; i++) {
         const ml_derp_region_t *r = &ml->derp_regions[i];
         if (probes[i].best_us == INT64_MAX) continue;
         ESP_LOGI(TAG, "Region %u (%s): %d ms", r->region_id, r->code, (int)(probes[i].best_us / 1000));
+        ml->derp_latency[answered].region = r->region_id;
+        ml->derp_latency[answered].us = (uint32_t)probes[i].best_us;
+        answered++;
         if (r->region_id == current) current_us = probes[i].best_us;
         if (probes[i].best_us < best) {
             best = probes[i].best_us;
             nearest = r->region_id;
         }
     }
+    if (answered) ml->derp_latency_count = answered;
     if (nearest) {
         ESP_LOGI(TAG, "Nearest region: %u", nearest);
         /* No answer from the current one is no reason to leave it: whether

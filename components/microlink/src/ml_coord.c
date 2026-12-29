@@ -1084,6 +1084,13 @@ static void add_hostinfo(microlink_t *ml, cJSON *root) {
         if (ml->stun_nat_checked) {
             cJSON_AddBoolToObject(netinfo, "MappingVariesByDestIP", ml->nat_mapping_varies);
         }
+        /* Only for the admin console */
+        cJSON *latency = ml->derp_latency_count ? cJSON_AddObjectToObject(netinfo, "DERPLatency") : NULL;
+        for (int i = 0; latency && i < ml->derp_latency_count; i++) {
+            char name[16];
+            snprintf(name, sizeof(name), "%u-v4", ml->derp_latency[i].region);
+            cJSON_AddNumberToObject(latency, name, ml->derp_latency[i].us / 1e6);
+        }
         cJSON_AddItemToObject(hostinfo, "NetInfo", netinfo);
     }
 
@@ -1112,6 +1119,33 @@ static void add_hostinfo(microlink_t *ml, cJSON *root) {
     }
 
     cJSON_AddItemToObject(root, "Hostinfo", hostinfo);
+}
+
+static void add_challenge_response(microlink_t *ml, cJSON *root) {
+    /* NodeKeyChallengeResponse - prove we own the WireGuard private key
+     * Server sends challenge public key in EarlyNoise; we respond with
+     * X25519(wg_private_key, challenge_public_key). (v1 lines 1754-1785) */
+    if (ml->coord_st.has_node_key_challenge) {
+        ESP_LOGI(TAG, "Computing NodeKeyChallengeResponse...");
+
+        /* X25519(wg_private_key, challenge_public_key) */
+        uint8_t challenge_pub_copy[32];
+        memcpy(challenge_pub_copy, ml->coord_st.node_key_challenge, 32);
+        challenge_pub_copy[31] &= 0x7F;  /* Clear high bit per RFC 7748 */
+
+        uint8_t challenge_response[32];
+        x25519(challenge_response, ml->wg_private_key, challenge_pub_copy, 1);
+
+        /* Encode as "chalresp:hex..." */
+        char chalresp_hex[65];
+        bytes_to_hex(challenge_response, 32, chalresp_hex);
+        char chalresp_str[80];
+        snprintf(chalresp_str, sizeof(chalresp_str), "chalresp:%s", chalresp_hex);
+        cJSON_AddStringToObject(root, "NodeKeyChallengeResponse", chalresp_str);
+        ESP_LOGI(TAG, "Added NodeKeyChallengeResponse");
+    } else {
+        ESP_LOGI(TAG, "No nodeKeyChallenge from server (normal for Ionscale)");
+    }
 }
 
 static int do_register(microlink_t *ml, ml_noise_state_t *noise) {
@@ -1145,30 +1179,7 @@ static int do_register(microlink_t *ml, ml_noise_state_t *noise) {
 
     add_hostinfo(ml, root);
 
-    /* NodeKeyChallengeResponse - prove we own the WireGuard private key
-     * Server sends challenge public key in EarlyNoise; we respond with
-     * X25519(wg_private_key, challenge_public_key). (v1 lines 1754-1785) */
-    if (ml->coord_st.has_node_key_challenge) {
-        ESP_LOGI(TAG, "Computing NodeKeyChallengeResponse...");
-
-        /* X25519(wg_private_key, challenge_public_key) */
-        uint8_t challenge_pub_copy[32];
-        memcpy(challenge_pub_copy, ml->coord_st.node_key_challenge, 32);
-        challenge_pub_copy[31] &= 0x7F;  /* Clear high bit per RFC 7748 */
-
-        uint8_t challenge_response[32];
-        x25519(challenge_response, ml->wg_private_key, challenge_pub_copy, 1);
-
-        /* Encode as "chalresp:hex..." */
-        char chalresp_hex[65];
-        bytes_to_hex(challenge_response, 32, chalresp_hex);
-        char chalresp_str[80];
-        snprintf(chalresp_str, sizeof(chalresp_str), "chalresp:%s", chalresp_hex);
-        cJSON_AddStringToObject(root, "NodeKeyChallengeResponse", chalresp_str);
-        ESP_LOGI(TAG, "Added NodeKeyChallengeResponse");
-    } else {
-        ESP_LOGI(TAG, "No nodeKeyChallenge from server (normal for Ionscale)");
-    }
+    add_challenge_response(ml, root);
 
     char *json_str = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
@@ -2015,17 +2026,19 @@ static void measure_home_region(microlink_t *ml) {
 /* Measure again while connected. True: we have a new home region, which the
  * control plane has to be told. */
 static bool review_home_region(microlink_t *ml, uint64_t now) {
+    const bool asked = ml->derp_measure_now;
     if (ML_DERP_REGION != 0 || ml->derp_region_count == 0 ||
-        now - ml->derp_measured_ms < ML_DERP_MEASURE_MS) {
+        (!asked && now - ml->derp_measured_ms < ML_DERP_MEASURE_MS)) {
         return false;
     }
     ml->derp_measured_ms = now;
     uint16_t region = ml_netcheck_nearest(ml, ml->derp_home_region);
+    if (asked) ml->derp_measure_now = false;
     if (region == 0 || region == ml->derp_home_region) {
         ml->derp_better_region = 0;
         return false;
     }
-    if (region != ml->derp_better_region) {
+    if (!asked && region != ml->derp_better_region) {
         ml->derp_better_region = region;    /* once can be chance */
         return false;
     }
@@ -2951,13 +2964,58 @@ static int do_read_initial_netmap(microlink_t *ml, ml_noise_state_t *noise) {
     return 0;
 }
 
+/* POST on a stream of its own, next to the long poll. Takes root. The response
+ * is read and dropped by poll_map_update(). */
+static int post_beside_long_poll(microlink_t *ml, ml_noise_state_t *noise, const char *path, cJSON *root) {
+    char *json_str = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    if (!json_str) return -1;
+    size_t json_len = strlen(json_str);
+
+    /* Client-initiated streams are odd. Streams 1, 3, 5 are used by register,
+     * fetch peers, and long-poll; h2_next_stream_id starts again with every
+     * connection. */
+    if (ml->h2_next_stream_id < 7) ml->h2_next_stream_id = 7;
+    uint32_t sid = ml->h2_next_stream_id;
+    ml->h2_next_stream_id += 2;
+
+    int result = -1;
+    size_t size = json_len + 512;
+    uint8_t *buf = ml_psram_malloc(size);
+    if (buf) {
+        int head = ml_h2_build_headers_frame(buf, size, "POST", path, CTRL_HOST(ml), "application/json", sid, false);
+        int body = head < 0 ? -1 : ml_h2_build_data_frame(buf + head, size - head, (uint8_t *)json_str, json_len,
+                                                          sid, true);  /* END_STREAM */
+        if (body >= 0 && noise_send(ml, noise, buf, head + body) >= 0) result = 0;
+    }
+    free(buf);
+    free(json_str);
+    if (result < 0) ESP_LOGE(TAG, "POST %s failed", path);
+    return result;
+}
+
+/* As "tailscale logout": a registration that has expired long ago. The node
+ * stays in the admin console (only ephemeral ones go), as expired. */
+static void do_log_out(microlink_t *ml, ml_noise_state_t *noise) {
+    cJSON *root = cJSON_CreateObject();
+    if (!root) return;
+    cJSON_AddNumberToObject(root, "Version", ML_CTRL_PROTOCOL_VER);
+    char key_hex[65], key_str[80];
+    bytes_to_hex(ml->wg_public_key, 32, key_hex);
+    snprintf(key_str, sizeof(key_str), "nodekey:%s", key_hex);
+    cJSON_AddStringToObject(root, "NodeKey", key_str);
+    cJSON_AddStringToObject(root, "Expiry", "1970-01-01T00:02:03Z");
+    add_hostinfo(ml, root);
+    add_challenge_response(ml, root);
+    if (post_beside_long_poll(ml, noise, "/machine/register", root) == 0) ESP_LOGI(TAG, "Logged out");
+}
+
 /* Send a "lite" endpoint update to the control plane.
  * This is a non-streaming MapRequest (Stream=false, OmitPeers=true) that
  * only updates our endpoints and hostinfo. Required because Version >= 68
  * means the control plane IGNORES Endpoints in streaming (Stream=true)
  * MapRequests. The reference client uses a dedicated "updateRoutine" for this.
  *
- * Uses H2 stream 7. Response body is discarded (only HTTP status matters).
  * Returns 0 on success, -1 on send failure. */
 static int do_send_endpoint_update(microlink_t *ml, ml_noise_state_t *noise) {
     if (ml->stun_public_ip == 0 && !ml->stun_has_ipv6) {
@@ -2992,52 +3050,8 @@ static int do_send_endpoint_update(microlink_t *ml, ml_noise_state_t *noise) {
     /* Endpoints + EndpointTypes */
     int ep_count = add_endpoints_to_json(ml, root);
 
-    char *json_str = cJSON_PrintUnformatted(root);
-    cJSON_Delete(root);
-    if (!json_str) return -1;
-
-    size_t json_len = strlen(json_str);
-    ESP_LOGI(TAG, "Endpoint update: %d bytes, %d endpoints (Stream=false, OmitPeers=true)",
-             (int)json_len, ep_count);
-
-    /* Use incrementing odd stream IDs (H2 client-initiated = odd).
-     * Streams 1, 3, 5 are used by register, fetch peers, and long-poll.
-     * Start at 7, increment by 2 for each endpoint update.
-     * Reset to 7 on reconnect (h2_next_stream_id initialized in connect). */
-    if (ml->h2_next_stream_id < 7) ml->h2_next_stream_id = 7;
-    uint32_t sid = ml->h2_next_stream_id;
-    ml->h2_next_stream_id += 2;
-
-    uint8_t *h2_buf = ml_psram_malloc(json_len + 512);
-    if (!h2_buf) { free(json_str); return -1; }
-
-    int h2_pos = 0;
-    int hdr_len = ml_h2_build_headers_frame(h2_buf, json_len + 512,
-                                              "POST", "/machine/map",
-                                              CTRL_HOST(ml), "application/json",
-                                              sid, false);
-    if (hdr_len < 0) { free(json_str); free(h2_buf); return -1; }
-    h2_pos += hdr_len;
-
-    int data_len = ml_h2_build_data_frame(h2_buf + h2_pos, json_len + 512 - h2_pos,
-                                            (uint8_t *)json_str, json_len,
-                                            sid, true);  /* END_STREAM */
-    free(json_str);
-    if (data_len < 0) { free(h2_buf); return -1; }
-    h2_pos += data_len;
-
-    if (noise_send(ml, noise, h2_buf, h2_pos) < 0) {
-        free(h2_buf);
-        ESP_LOGE(TAG, "Failed to send endpoint update");
-        return -1;
-    }
-    free(h2_buf);
-
-    ESP_LOGD(TAG, "Endpoint update sent on H2 stream %lu", (unsigned long)sid);
-    /* Response body is discarded — server may send empty response or
-     * we'll consume it in the next poll_map_update() iteration.
-     * Only the HTTP status code matters (200 = success). */
-    return 0;
+    ESP_LOGI(TAG, "Endpoint update: %d endpoints (Stream=false, OmitPeers=true)", ep_count);
+    return post_beside_long_poll(ml, noise, "/machine/map", root);
 }
 
 static int poll_map_update(microlink_t *ml, ml_noise_state_t *noise) {
@@ -3366,11 +3380,19 @@ void ml_coord_task(void *arg) {
                     break;
                 }
 
+                if (ml->log_out_now) {
+                    do_log_out(ml, &noise);
+                    ml->log_out_now = false;
+                }
+
+                const bool measure_now = ml->derp_measure_now;
                 if (review_home_region(ml, now)) {
                     /* Peers learn it from the control plane; those with a
                      * direct path do not notice the change. */
                     do_send_endpoint_update(ml, &noise);
                     xEventGroupSetBits(ml->events, ML_EVT_DERP_RECONNECT);
+                } else if (measure_now) {
+                    do_send_endpoint_update(ml, &noise);    /* the new latencies */
                 }
 
                 /* Check for STUN response in queue (IPv4 or IPv6) */

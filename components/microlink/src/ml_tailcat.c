@@ -82,6 +82,10 @@ static bool choose_relay(microlink_t *ml) {
         /* The clients would not find it either: the address is lost. */
         ESP_LOGW(TAG, "Relay %u is gone, choosing another one: the address changes", id);
     }
+    if (region && tc->config.measure) {
+        const ml_derp_region_t *faster = find_region(ml, ml_netcheck_nearest(ml, id));
+        if (faster) region = faster;
+    }
     if (!region) {
         region = find_region(ml, ml_netcheck_nearest(ml, 0));
         /* Without any answer (UDP is blocked) the first one: relays work over HTTPS. */

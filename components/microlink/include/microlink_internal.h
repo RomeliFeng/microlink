@@ -648,10 +648,16 @@ struct microlink_s {
     /* DERP map (parsed from MapResponse, owned by coord task) */
     ml_derp_region_t derp_regions[ML_MAX_DERP_REGIONS];
     uint8_t derp_region_count;
+    /* The last measurement, for NetInfo; apart from derp_regions, which every
+     * new DERP map writes again. */
+    struct { uint16_t region; uint32_t us; } derp_latency[ML_MAX_DERP_REGIONS];
+    uint8_t derp_latency_count;
     uint16_t derp_home_region;      /* Our PreferredDERP region */
     uint16_t derp_measured_region;  /* CONFIG_ML_DERP_REGION=0: the fastest one, once measured */
     uint16_t derp_better_region;    /* the last measurement found this one worth a change */
     uint64_t derp_measured_ms;      /* when that was */
+    volatile bool derp_measure_now; /* asked for by microlink_measure_relays() */
+    volatile bool log_out_now;      /* asked for by microlink_log_out() */
 
     /* Set: this context serves tailcat clients instead of joining a tailnet.
      * There is no control plane; ml_tailcat_task runs in place of the coord

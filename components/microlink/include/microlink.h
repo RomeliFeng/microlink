@@ -272,9 +272,9 @@ bool microlink_has_login(void);
  * @brief End the stored login, as "tailscale logout" does, and erase it. The
  * next time somebody has to log in again.
  *
- * The machine key stays: for the same account it is the same device again,
- * unless the control plane has removed it. microlink_factory_reset() makes it
- * a new one.
+ * The machine key stays: for the same account it is the same device again.
+ * Until then it is listed as expired in the admin console, where only an admin
+ * can remove it. microlink_factory_reset() makes it a new device.
  *
  * Call it with no tailnet instance running; a tailcat one may be. Blocks for
  * some seconds, up to a minute without an answer.

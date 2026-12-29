@@ -1149,9 +1149,8 @@ static void add_challenge_response(microlink_t *ml, cJSON *root) {
 }
 
 /* log_out: as "tailscale logout", a registration that has expired long ago. The
- * server removes an ephemeral node then; another one stays in the admin console,
- * as expired. So it is called ephemeral here, and only here: such a node would
- * also be removed whenever it is offline for an hour. */
+ * node stays in the admin console, as expired. Only one that was ephemeral from
+ * its first login is removed; that cannot be changed later. */
 static int do_register(microlink_t *ml, ml_noise_state_t *noise, bool log_out) {
     int64_t t_reg_start = esp_timer_get_time();
 
@@ -1181,10 +1180,7 @@ static int do_register(microlink_t *ml, ml_noise_state_t *noise, bool log_out) {
         cJSON_AddItemToObject(root, "Auth", auth);
     }
 
-    if (log_out) {
-        cJSON_AddStringToObject(root, "Expiry", "1970-01-01T00:02:03Z");
-        cJSON_AddBoolToObject(root, "Ephemeral", true);
-    }
+    if (log_out) cJSON_AddStringToObject(root, "Expiry", "1970-01-01T00:02:03Z");
 
     add_hostinfo(ml, root);
 

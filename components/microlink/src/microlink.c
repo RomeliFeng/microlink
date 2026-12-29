@@ -44,6 +44,7 @@ static const char *TAG = "microlink";
 #define NVS_KEY_DISCO_PRI   "disco_pri"
 #define NVS_KEY_DISCO_PUB   "disco_pub"
 #define NVS_KEY_VPN_IP      "vpn_ip"
+#define NVS_KEY_LOGGED_IN   "logged_in"
 
 /* X25519 from x25519.h */
 #include "x25519.h"
@@ -181,7 +182,7 @@ bool microlink_has_stored_credentials(void) {
     }
     uint8_t key[32];
     size_t len = sizeof(key);
-    bool found = (nvs_get_blob(nvs, NVS_KEY_WG_PRI, key, &len) == ESP_OK);
+    bool found = (nvs_get_blob(nvs, NVS_KEY_MACHINE_PRI, key, &len) == ESP_OK);
     nvs_close(nvs);
     return found;
 }
@@ -189,22 +190,6 @@ bool microlink_has_stored_credentials(void) {
 /* ============================================================================
  * Factory Reset
  * ========================================================================== */
-
-esp_err_t microlink_forget_login(void) {
-    nvs_handle_t nvs;
-    esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &nvs);
-    if (err != ESP_OK) return err;
-    nvs_erase_key(nvs, NVS_KEY_WG_PUB);
-    err = nvs_erase_key(nvs, NVS_KEY_WG_PRI);
-    if (err == ESP_ERR_NVS_NOT_FOUND) err = ESP_OK;
-    if (err == ESP_OK) err = nvs_commit(nvs);
-    nvs_close(nvs);
-
-    ml_peer_nvs_init();
-    ml_peer_nvs_clear();
-    ml_peer_nvs_deinit();
-    return err;
-}
 
 esp_err_t microlink_factory_reset(void) {
     esp_err_t err;
@@ -1186,16 +1171,116 @@ void microlink_measure_relays(microlink_t *ml) {
     if (ml && ML_DERP_REGION == 0) ml->derp_measure_now = true;
 }
 
-esp_err_t microlink_log_out(microlink_t *ml) {
-    if (!ml) return ESP_ERR_INVALID_ARG;
-    ml->log_out_now = true;
-    for (int i = 0; i < 30 && ml->log_out_now; i++) vTaskDelay(pdMS_TO_TICKS(100));
-    if (ml->log_out_now) {
-        ml->log_out_now = false;
-        return ESP_ERR_TIMEOUT;
+/* ============================================================================
+ * The stored login
+ * ========================================================================== */
+
+void ml_save_logged_in(bool logged_in) {
+    nvs_handle_t nvs;
+    if (nvs_open(NVS_NAMESPACE, NVS_READWRITE, &nvs) != ESP_OK) return;
+    uint8_t saved;
+    if (nvs_get_u8(nvs, NVS_KEY_LOGGED_IN, &saved) != ESP_OK || saved != logged_in) {
+        nvs_set_u8(nvs, NVS_KEY_LOGGED_IN, logged_in);
+        nvs_commit(nvs);
     }
-    vTaskDelay(pdMS_TO_TICKS(500));     /* sent, before the socket is closed */
-    return ESP_OK;
+    nvs_close(nvs);
+}
+
+bool microlink_has_login(void) {
+    nvs_handle_t nvs;
+    if (nvs_open(NVS_NAMESPACE, NVS_READONLY, &nvs) != ESP_OK) return false;
+    uint8_t logged_in = 0;
+    size_t size = 0;
+    bool found = nvs_get_blob(nvs, NVS_KEY_WG_PRI, NULL, &size) == ESP_OK;
+    /* Without the flag it was stored before there was one: logged in once it had an address */
+    if (found && nvs_get_u8(nvs, NVS_KEY_LOGGED_IN, &logged_in) != ESP_OK) {
+        logged_in = nvs_get_blob(nvs, NVS_KEY_VPN_IP, NULL, &size) == ESP_OK;
+    }
+    nvs_close(nvs);
+    return found && logged_in;
+}
+
+/* The address stays: the control plane may not repeat it, see issue #72. */
+static esp_err_t forget_login(void) {
+    ml_save_logged_in(false);
+    nvs_handle_t nvs;
+    esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &nvs);
+    if (err != ESP_OK) return err;
+    nvs_erase_key(nvs, NVS_KEY_WG_PUB);
+    err = nvs_erase_key(nvs, NVS_KEY_WG_PRI);
+    if (err == ESP_ERR_NVS_NOT_FOUND) err = ESP_OK;
+    if (err == ESP_OK) err = nvs_commit(nvs);
+    nvs_close(nvs);
+
+    /* The peers of that account; a running tailcat instance uses this storage */
+    portENTER_CRITICAL(&s_orphan_mux);
+    bool in_use = s_live_contexts > 0;
+    portEXIT_CRITICAL(&s_orphan_mux);
+    if (!in_use) {
+        ml_peer_nvs_init();
+        ml_peer_nvs_clear();
+        ml_peer_nvs_deinit();
+    }
+    return err;
+}
+
+typedef struct {
+    microlink_t *ml;
+    SemaphoreHandle_t finished;     /* not a notification: the caller may use those */
+    bool done;
+} log_out_job_t;
+
+static void log_out_task(void *arg) {
+    log_out_job_t *job = arg;
+    job->done = ml_coord_log_out(job->ml);
+    xSemaphoreGive(job->finished);
+#if CONFIG_ML_TASK_STACKS_IN_PSRAM
+    vTaskDeleteWithCaps(NULL);
+#else
+    vTaskDelete(NULL);
+#endif
+}
+
+esp_err_t microlink_log_out(const microlink_config_t *config) {
+    if (!config) return ESP_ERR_INVALID_ARG;
+    log_out_job_t job = {0};
+    if (microlink_has_login()) {
+        /* Only what a control connection uses: no queues, no tunnel, nothing
+         * that a running tailcat instance shares. */
+        microlink_t *ml = ml_psram_calloc(1, sizeof(microlink_t));
+        if (!ml) return ESP_ERR_NO_MEM;
+        ml_no_sockets_yet(ml);
+        ml->config.device_name = config->device_name;
+        if (config->ctrl_host) strlcpy(ml->ctrl_host, config->ctrl_host, sizeof(ml->ctrl_host));
+        if (config->ctrl_noise_pubkey) {
+            memcpy(ml->ctrl_noise_pubkey, config->ctrl_noise_pubkey, 32);
+            ml->ctrl_noise_pubkey_set = true;
+        }
+        ml->events = xEventGroupCreate();
+        job.ml = ml;
+        job.finished = xSemaphoreCreateBinary();
+        if (ml->events && job.finished && load_or_generate_keys(ml) == ESP_OK) {
+#if CONFIG_ML_TASK_STACKS_IN_PSRAM
+            BaseType_t created = xTaskCreateWithCaps(log_out_task, "ml_log_out", ML_TASK_COORD_STACK, &job,
+                                                     ML_TASK_COORD_PRIO, NULL, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+#else
+            BaseType_t created = xTaskCreate(log_out_task, "ml_log_out", ML_TASK_COORD_STACK, &job,
+                                             ML_TASK_COORD_PRIO, NULL);
+#endif
+            /* The sockets have timeouts: it always comes back */
+            if (created == pdPASS) xSemaphoreTake(job.finished, portMAX_DELAY);
+        }
+        if (job.finished) vSemaphoreDelete(job.finished);
+        if (ml->events) vEventGroupDelete(ml->events);
+        mbedtls_platform_zeroize(ml, sizeof(*ml));
+        free(ml);
+        ESP_LOGI(TAG, "Logged out%s", job.done ? "" : ", but the control plane does not know");
+    } else {
+        job.done = true;
+    }
+    esp_err_t err = forget_login();
+    if (err != ESP_OK) return err;
+    return job.done ? ESP_OK : ESP_ERR_TIMEOUT;
 }
 
 int microlink_get_peer_count(const microlink_t *ml) {

@@ -1148,7 +1148,11 @@ static void add_challenge_response(microlink_t *ml, cJSON *root) {
     }
 }
 
-static int do_register(microlink_t *ml, ml_noise_state_t *noise) {
+/* log_out: as "tailscale logout", a registration that has expired long ago. The
+ * server removes an ephemeral node then; another one stays in the admin console,
+ * as expired. So it is called ephemeral here, and only here: such a node would
+ * also be removed whenever it is offline for an hour. */
+static int do_register(microlink_t *ml, ml_noise_state_t *noise, bool log_out) {
     int64_t t_reg_start = esp_timer_get_time();
 
     /* Build RegisterRequest JSON */
@@ -1175,6 +1179,11 @@ static int do_register(microlink_t *ml, ml_noise_state_t *noise) {
         cJSON *auth = cJSON_CreateObject();
         cJSON_AddStringToObject(auth, "AuthKey", ml->config.auth_key);
         cJSON_AddItemToObject(root, "Auth", auth);
+    }
+
+    if (log_out) {
+        cJSON_AddStringToObject(root, "Expiry", "1970-01-01T00:02:03Z");
+        cJSON_AddBoolToObject(root, "Ephemeral", true);
     }
 
     add_hostinfo(ml, root);
@@ -2964,58 +2973,13 @@ static int do_read_initial_netmap(microlink_t *ml, ml_noise_state_t *noise) {
     return 0;
 }
 
-/* POST on a stream of its own, next to the long poll. Takes root. The response
- * is read and dropped by poll_map_update(). */
-static int post_beside_long_poll(microlink_t *ml, ml_noise_state_t *noise, const char *path, cJSON *root) {
-    char *json_str = cJSON_PrintUnformatted(root);
-    cJSON_Delete(root);
-    if (!json_str) return -1;
-    size_t json_len = strlen(json_str);
-
-    /* Client-initiated streams are odd. Streams 1, 3, 5 are used by register,
-     * fetch peers, and long-poll; h2_next_stream_id starts again with every
-     * connection. */
-    if (ml->h2_next_stream_id < 7) ml->h2_next_stream_id = 7;
-    uint32_t sid = ml->h2_next_stream_id;
-    ml->h2_next_stream_id += 2;
-
-    int result = -1;
-    size_t size = json_len + 512;
-    uint8_t *buf = ml_psram_malloc(size);
-    if (buf) {
-        int head = ml_h2_build_headers_frame(buf, size, "POST", path, CTRL_HOST(ml), "application/json", sid, false);
-        int body = head < 0 ? -1 : ml_h2_build_data_frame(buf + head, size - head, (uint8_t *)json_str, json_len,
-                                                          sid, true);  /* END_STREAM */
-        if (body >= 0 && noise_send(ml, noise, buf, head + body) >= 0) result = 0;
-    }
-    free(buf);
-    free(json_str);
-    if (result < 0) ESP_LOGE(TAG, "POST %s failed", path);
-    return result;
-}
-
-/* As "tailscale logout": a registration that has expired long ago. The node
- * stays in the admin console (only ephemeral ones go), as expired. */
-static void do_log_out(microlink_t *ml, ml_noise_state_t *noise) {
-    cJSON *root = cJSON_CreateObject();
-    if (!root) return;
-    cJSON_AddNumberToObject(root, "Version", ML_CTRL_PROTOCOL_VER);
-    char key_hex[65], key_str[80];
-    bytes_to_hex(ml->wg_public_key, 32, key_hex);
-    snprintf(key_str, sizeof(key_str), "nodekey:%s", key_hex);
-    cJSON_AddStringToObject(root, "NodeKey", key_str);
-    cJSON_AddStringToObject(root, "Expiry", "1970-01-01T00:02:03Z");
-    add_hostinfo(ml, root);
-    add_challenge_response(ml, root);
-    if (post_beside_long_poll(ml, noise, "/machine/register", root) == 0) ESP_LOGI(TAG, "Logged out");
-}
-
 /* Send a "lite" endpoint update to the control plane.
  * This is a non-streaming MapRequest (Stream=false, OmitPeers=true) that
  * only updates our endpoints and hostinfo. Required because Version >= 68
  * means the control plane IGNORES Endpoints in streaming (Stream=true)
  * MapRequests. The reference client uses a dedicated "updateRoutine" for this.
  *
+ * Uses H2 stream 7. Response body is discarded (only HTTP status matters).
  * Returns 0 on success, -1 on send failure. */
 static int do_send_endpoint_update(microlink_t *ml, ml_noise_state_t *noise) {
     if (ml->stun_public_ip == 0 && !ml->stun_has_ipv6) {
@@ -3050,8 +3014,52 @@ static int do_send_endpoint_update(microlink_t *ml, ml_noise_state_t *noise) {
     /* Endpoints + EndpointTypes */
     int ep_count = add_endpoints_to_json(ml, root);
 
-    ESP_LOGI(TAG, "Endpoint update: %d endpoints (Stream=false, OmitPeers=true)", ep_count);
-    return post_beside_long_poll(ml, noise, "/machine/map", root);
+    char *json_str = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    if (!json_str) return -1;
+
+    size_t json_len = strlen(json_str);
+    ESP_LOGI(TAG, "Endpoint update: %d bytes, %d endpoints (Stream=false, OmitPeers=true)",
+             (int)json_len, ep_count);
+
+    /* Use incrementing odd stream IDs (H2 client-initiated = odd).
+     * Streams 1, 3, 5 are used by register, fetch peers, and long-poll.
+     * Start at 7, increment by 2 for each endpoint update.
+     * Reset to 7 on reconnect (h2_next_stream_id initialized in connect). */
+    if (ml->h2_next_stream_id < 7) ml->h2_next_stream_id = 7;
+    uint32_t sid = ml->h2_next_stream_id;
+    ml->h2_next_stream_id += 2;
+
+    uint8_t *h2_buf = ml_psram_malloc(json_len + 512);
+    if (!h2_buf) { free(json_str); return -1; }
+
+    int h2_pos = 0;
+    int hdr_len = ml_h2_build_headers_frame(h2_buf, json_len + 512,
+                                              "POST", "/machine/map",
+                                              CTRL_HOST(ml), "application/json",
+                                              sid, false);
+    if (hdr_len < 0) { free(json_str); free(h2_buf); return -1; }
+    h2_pos += hdr_len;
+
+    int data_len = ml_h2_build_data_frame(h2_buf + h2_pos, json_len + 512 - h2_pos,
+                                            (uint8_t *)json_str, json_len,
+                                            sid, true);  /* END_STREAM */
+    free(json_str);
+    if (data_len < 0) { free(h2_buf); return -1; }
+    h2_pos += data_len;
+
+    if (noise_send(ml, noise, h2_buf, h2_pos) < 0) {
+        free(h2_buf);
+        ESP_LOGE(TAG, "Failed to send endpoint update");
+        return -1;
+    }
+    free(h2_buf);
+
+    ESP_LOGD(TAG, "Endpoint update sent on H2 stream %lu", (unsigned long)sid);
+    /* Response body is discarded — server may send empty response or
+     * we'll consume it in the next poll_map_update() iteration.
+     * Only the HTTP status code matters (200 = success). */
+    return 0;
 }
 
 static int poll_map_update(microlink_t *ml, ml_noise_state_t *noise) {
@@ -3227,7 +3235,7 @@ void ml_coord_task(void *arg) {
             ESP_LOGI(TAG, "Registering...");
             {
                 uint64_t reg_start_ms = ml_get_time_ms();
-                int reg_rc = do_register(ml, &noise);
+                int reg_rc = do_register(ml, &noise, false);
                 if (reg_rc == ML_REG_NEEDS_LOGIN || reg_rc == ML_REG_PENDING) {
                     /* Reconnect at once and send the Followup (register uses
                      * stream 1 of a fresh connection). */
@@ -3359,6 +3367,7 @@ void ml_coord_task(void *arg) {
 
             state = COORD_LONG_POLL;
             ml->state = ML_STATE_CONNECTED;
+            ml_save_logged_in(true);
             reconnect_attempts = 0;
             ml_ota_confirm();
             last_activity_ms = ml_get_time_ms();
@@ -3378,11 +3387,6 @@ void ml_coord_task(void *arg) {
                     ESP_LOGW(TAG, "Control plane watchdog timeout");
                     state = COORD_RECONNECTING;
                     break;
-                }
-
-                if (ml->log_out_now) {
-                    do_log_out(ml, &noise);
-                    ml->log_out_now = false;
                 }
 
                 const bool measure_now = ml->derp_measure_now;
@@ -3687,4 +3691,21 @@ void ml_coord_task(void *arg) {
 
     ESP_LOGI(TAG, "Coord task exiting");
     ml_task_exit(ml, ML_TASK_BIT_COORD);
+}
+
+bool ml_coord_log_out(microlink_t *ml) {
+    ml_noise_state_t noise = {0};
+    int rc = -1;
+    if (do_tcp_connect(ml) == 0 && do_noise_handshake(ml, &noise) == 0) {
+        process_proactive_frames(ml, &noise);
+        coord_set_rcv_timeout(ml, 10000);
+        if (do_h2_preface(ml, &noise) == 0) rc = do_register(ml, &noise, true);
+    }
+    coord_close_conn(ml);
+    s_captive_portal = false;   /* for the next instance: this one does not retry */
+    free(ml->coord_st.extra_data);
+    ml->coord_st.extra_data = NULL;
+    memset(&noise, 0, sizeof(noise));
+    /* The answer to an expired key may ask for a new login: also done */
+    return rc == 0 || rc == ML_REG_NEEDS_LOGIN || rc == ML_REG_PENDING;
 }

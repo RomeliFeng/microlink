@@ -264,19 +264,26 @@ void microlink_get_relay_info(const microlink_t *ml, microlink_relay_info_t *inf
 void microlink_measure_relays(microlink_t *ml);
 
 /**
- * @brief Tell the control plane that this login is over, as "tailscale logout"
- * does. Blocks up to 3 s. Then destroy the instance and call
- * microlink_forget_login().
- * @return ESP_ERR_TIMEOUT if there is no control connection
+ * @brief Whether there is a stored login, also while no instance is running
  */
-esp_err_t microlink_log_out(microlink_t *ml);
+bool microlink_has_login(void);
 
 /**
- * @brief Erase the login, with no instance running. The next one has to be
- * logged in again. The machine key stays, so for the same account it is still
- * the same device. microlink_factory_reset() makes it a new one.
+ * @brief End the stored login, as "tailscale logout" does, and erase it. The
+ * next time somebody has to log in again.
+ *
+ * The machine key stays: for the same account it is the same device again,
+ * unless the control plane has removed it. microlink_factory_reset() makes it
+ * a new one.
+ *
+ * Call it with no tailnet instance running; a tailcat one may be. Blocks for
+ * some seconds, up to a minute without an answer.
+ *
+ * @param config device_name, ctrl_host and ctrl_noise_pubkey as for microlink_init()
+ * @return ESP_OK, or ESP_ERR_TIMEOUT if the control plane does not know it. It
+ * is erased here in both cases.
  */
-esp_err_t microlink_forget_login(void);
+esp_err_t microlink_log_out(const microlink_config_t *config);
 
 /**
  * @brief Get our assigned VPN IP
@@ -578,4 +585,4 @@ void microlink_tcp_close(microlink_tcp_socket_t *sock);
 
 #ifdef __cplusplus
 }
-#endif
+#endif

@@ -657,7 +657,6 @@ struct microlink_s {
     uint16_t derp_better_region;    /* the last measurement found this one worth a change */
     uint64_t derp_measured_ms;      /* when that was */
     volatile bool derp_measure_now; /* asked for by microlink_measure_relays() */
-    volatile bool log_out_now;      /* asked for by microlink_log_out() */
 
     /* Set: this context serves tailcat clients instead of joining a tailnet.
      * There is no control plane; ml_tailcat_task runs in place of the coord
@@ -770,6 +769,13 @@ bool ml_lan_ipv4(uint32_t *ip_out);
  *  where the control plane omits Node.Addresses for an already-known node
  *  (see issue #72). Best-effort; failures are not fatal. */
 void ml_save_vpn_ip_nvs(uint32_t vpn_ip);
+
+/** Remember whether the stored node key is logged in. Writes only a change. */
+void ml_save_logged_in(bool logged_in);
+
+/** End the login of ml's keys at the control plane, without the tasks of an
+ *  instance. Needs the stack of the coord task. False: it did not answer. */
+bool ml_coord_log_out(microlink_t *ml);
 
 /* ml_net_io.c */
 void ml_net_io_task(void *arg);

@@ -133,6 +133,11 @@ extern "C" {
  * (server keepalives arrive every ~15-60s). If the socket still reports
  * connected but nothing has arrived in this long, force a reconnect. */
 #define ML_DERP_STALE_MS        90000
+/* CONFIG_ML_DERP_REGION=0: measure the regions again this often. Two
+ * measurements in a row must agree before the home region changes. */
+#define ML_DERP_MEASURE_MS      (5 * 60 * 1000)
+/* Round trip to the relay, for the status */
+#define ML_DERP_PING_US         (15 * 1000 * 1000)
 
 /* Tailscale control plane */
 #ifdef CONFIG_ML_CTRL_HOST
@@ -479,6 +484,8 @@ typedef struct {
     bool have_saved_session;
     bool connected;
     uint64_t last_recv_ms;          /* For keepalive watchdog */
+    int64_t ping_us;                /* When our last ping went out, 0 = none yet */
+    volatile uint32_t rtt_ms;       /* Its round trip, 0 = no answer yet */
 } ml_derp_conn_t;
 
 /* ============================================================================
@@ -643,6 +650,8 @@ struct microlink_s {
     uint8_t derp_region_count;
     uint16_t derp_home_region;      /* Our PreferredDERP region */
     uint16_t derp_measured_region;  /* CONFIG_ML_DERP_REGION=0: the fastest one, once measured */
+    uint16_t derp_better_region;    /* the last measurement found this one worth a change */
+    uint64_t derp_measured_ms;      /* when that was */
 
     /* Set: this context serves tailcat clients instead of joining a tailnet.
      * There is no control plane; ml_tailcat_task runs in place of the coord
@@ -775,8 +784,15 @@ void ml_derp_map_parse(microlink_t *ml, const struct cJSON *derp_map);
 
 /* ml_netcheck.c */
 /** Region of ml->derp_regions whose STUN server answers first; takes about
- *  2 s. 0 if none answered (UDP blocked) or there is no region. */
-uint16_t ml_netcheck_nearest(microlink_t *ml);
+ *  2 s. 0 if none answered (UDP blocked) or there is no region.
+ *  current (0 = none) is kept unless another one is a lot faster. */
+uint16_t ml_netcheck_nearest(microlink_t *ml, uint16_t current);
+
+/** Whether a relay at best_us is worth leaving the one at current_us for:
+ *  more than a third faster, as in tailscaled, and by at least 10 ms. */
+static inline bool ml_netcheck_worth_it(int64_t best_us, int64_t current_us) {
+    return best_us < current_us / 3 * 2 && current_us - best_us >= 10000;
+}
 
 /* ml_wg_mgr.c */
 void ml_wg_mgr_task(void *arg);

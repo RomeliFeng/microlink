@@ -242,6 +242,19 @@ microlink_state_t microlink_get_state(const microlink_t *ml);
  */
 bool microlink_is_connected(const microlink_t *ml);
 
+/** The relay (DERP) this device is reached through */
+typedef struct {
+    uint16_t region;        /* 0 = not known yet */
+    char name[24];          /* e.g. "Sydney" */
+    bool connected;
+    uint32_t latency_ms;    /* round trip over the connection, 0 = not measured yet */
+} microlink_relay_info_t;
+
+/**
+ * @brief Get the relay and how far away it is
+ */
+void microlink_get_relay_info(const microlink_t *ml, microlink_relay_info_t *info);
+
 /**
  * @brief Get our assigned VPN IP
  * @return VPN IP in host byte order, 0 if not yet assigned

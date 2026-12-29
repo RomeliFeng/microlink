@@ -68,7 +68,7 @@ static void collect(int sock, probe_t *probes, int count, int64_t sent_us) {
     }
 }
 
-uint16_t ml_netcheck_nearest(microlink_t *ml) {
+uint16_t ml_netcheck_nearest(microlink_t *ml, uint16_t current) {
     int count = ml->derp_region_count;
     if (count == 0) return 0;
     probe_t *probes = ml_psram_calloc(count, sizeof(probe_t));
@@ -91,11 +91,12 @@ uint16_t ml_netcheck_nearest(microlink_t *ml) {
         collect(sock, probes, count, start);
     }
 
-    int64_t best = INT64_MAX;
+    int64_t best = INT64_MAX, current_us = INT64_MAX;
     for (int i = 0; i < count; i++) {
         const ml_derp_region_t *r = &ml->derp_regions[i];
         if (probes[i].best_us == INT64_MAX) continue;
         ESP_LOGI(TAG, "Region %u (%s): %d ms", r->region_id, r->code, (int)(probes[i].best_us / 1000));
+        if (r->region_id == current) current_us = probes[i].best_us;
         if (probes[i].best_us < best) {
             best = probes[i].best_us;
             nearest = r->region_id;
@@ -103,6 +104,9 @@ uint16_t ml_netcheck_nearest(microlink_t *ml) {
     }
     if (nearest) {
         ESP_LOGI(TAG, "Nearest region: %u", nearest);
+        /* No answer from the current one is no reason to leave it: whether
+         * its relay works shows on the connection itself. */
+        if (current && (current_us == INT64_MAX || !ml_netcheck_worth_it(best, current_us))) nearest = current;
     } else {
         ESP_LOGW(TAG, "No region answered (UDP blocked?)");
     }

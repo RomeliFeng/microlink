@@ -83,7 +83,7 @@ static bool choose_relay(microlink_t *ml) {
         ESP_LOGW(TAG, "Relay %u is gone, choosing another one: the address changes", id);
     }
     if (!region) {
-        region = find_region(ml, ml_netcheck_nearest(ml));
+        region = find_region(ml, ml_netcheck_nearest(ml, 0));
         /* Without any answer (UDP is blocked) the first one: relays work over HTTPS. */
         for (int i = 0; !region && i < ml->derp_region_count; i++) {
             if (!ml->derp_regions[i].avoid) region = find_region(ml, ml->derp_regions[i].region_id);
@@ -216,6 +216,7 @@ void tailcat_get_status(tailcat_t *ml, tailcat_status_t *status) {
         strlcpy(status->region_name, tc->region_name, sizeof(status->region_name));
         strlcpy(status->address, tc->address, sizeof(status->address));
     }
+    status->latency_ms = ml->derp.connected ? ml->derp.rtt_ms : 0;
     status->clients = __atomic_load_n(&tc->clients, __ATOMIC_RELAXED);
     status->direct = __atomic_load_n(&tc->direct, __ATOMIC_RELAXED);
 }

@@ -380,7 +380,11 @@ static void dispatch_derp_frame(microlink_t *ml, uint8_t frame_type,
         break;
 
     case DERP_FRAME_PONG:
-        ESP_LOGD(TAG, "DERP PONG received");
+        if (payload && payload_len == sizeof(ml->derp.ping_us) &&
+            memcmp(payload, &ml->derp.ping_us, sizeof(ml->derp.ping_us)) == 0) {
+            int64_t took_ms = (esp_timer_get_time() - ml->derp.ping_us + 500) / 1000;
+            ml->derp.rtt_ms = took_ms > 0 ? (uint32_t)took_ms : 1;
+        }
         break;
 
     case DERP_FRAME_PEER_GONE:
@@ -777,6 +781,22 @@ void ml_derp_tx_task(void *arg) {
                      (unsigned long long)(loop_start - ml->derp.last_recv_ms));
             xEventGroupSetBits(ml->events, ML_EVT_DERP_RECONNECT);
             continue;
+        }
+
+        /* Measure the way to the relay over the connection itself: works
+         * where UDP (STUN) is blocked, too. The ping carries its time. */
+        {
+            int64_t now_us = esp_timer_get_time();
+            if (ml->derp.ping_us == 0 || now_us - ml->derp.ping_us >= ML_DERP_PING_US) {
+                ml->derp.ping_us = now_us;
+                uint8_t ping[sizeof(now_us)];
+                memcpy(ping, &now_us, sizeof(ping));
+                if (derp_write_frame(ml, DERP_FRAME_PING, ping, sizeof(ping)) < 0) {
+                    ml->derp.connected = false;
+                    xEventGroupSetBits(ml->events, ML_EVT_DERP_RECONNECT);
+                    continue;
+                }
+            }
         }
 
         /* ---- Phase 1: Drain TX queue FIRST (prioritize outgoing) ---- */
@@ -1370,6 +1390,8 @@ esp_err_t ml_derp_connect(microlink_t *ml) {
         ml_setsockopt(ml->derp.sockfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     }
 
+    ml->derp.ping_us = 0;
+    ml->derp.rtt_ms = 0;
     ml->derp.connected = true;
     ml->derp.last_recv_ms = ml_get_time_ms();
     xEventGroupSetBits(ml->events, ML_EVT_DERP_CONNECTED);
@@ -1387,6 +1409,7 @@ esp_err_t ml_derp_connect(microlink_t *ml) {
 
 void ml_derp_disconnect(microlink_t *ml) {
     ml->derp.connected = false;
+    ml->derp.rtt_ms = 0;
     xEventGroupClearBits(ml->events, ML_EVT_DERP_CONNECTED);
 
     if (ml->derp.sockfd >= 0) {

@@ -1150,6 +1150,21 @@ uint32_t microlink_get_vpn_ip(const microlink_t *ml) {
     return ml ? ml->vpn_ip : 0;
 }
 
+void microlink_get_relay_info(const microlink_t *ml, microlink_relay_info_t *info) {
+    memset(info, 0, sizeof(*info));
+    if (!ml) return;
+    info->connected = ml->derp.connected;
+    info->latency_ms = info->connected ? ml->derp.rtt_ms : 0;
+    for (int i = 0; i < ml->derp_region_count && i < ML_MAX_DERP_REGIONS; i++) {
+        const ml_derp_region_t *r = &ml->derp_regions[i];
+        if (r->region_id == ml->derp_home_region) {
+            info->region = r->region_id;
+            strlcpy(info->name, r->name[0] ? r->name : r->code, sizeof(info->name));
+            break;
+        }
+    }
+}
+
 int microlink_get_peer_count(const microlink_t *ml) {
     return ml ? ml->peer_count : 0;
 }

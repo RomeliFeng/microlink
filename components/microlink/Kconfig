@@ -83,8 +83,10 @@ menu "MicroLink V2 Configuration"
         default 9
         help
             0: ask the STUN server of every region at startup and take the
-            fastest one, like the official client. The rest of this text is
-            about a fixed region.
+            fastest one, like the official client. Measured again every 5
+            minutes; the region changes when another one is more than a third
+            faster twice in a row. The rest of this text is about a fixed
+            region.
 
             Tailscale DERP region ID to advertise as this node's home region
             (sent as Hostinfo.NetInfo.PreferredDERP) and to prefer for STUN

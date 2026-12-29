@@ -1996,15 +1996,42 @@ static void keep_measured_region(microlink_t *ml) {
     if (ml->derp_measured_region) ml->derp_home_region = ml->derp_measured_region;
 }
 
-/* CONFIG_ML_DERP_REGION=0: measure once, before the first DERP connection */
+static void set_measured_region(microlink_t *ml, uint16_t region) {
+    ml->derp_measured_region = region;
+    ml->derp_better_region = 0;
+    keep_measured_region(ml);
+    ml->stun_primary_ip = 0;    /* use this region's STUN server, too */
+    ml_stun_resolve_servers(ml);
+}
+
+/* CONFIG_ML_DERP_REGION=0: measure before the first DERP connection */
 static void measure_home_region(microlink_t *ml) {
     if (ML_DERP_REGION != 0 || ml->derp_measured_region || ml->derp_region_count == 0) return;
-    ml->derp_measured_region = ml_netcheck_nearest(ml);
-    if (ml->derp_measured_region) {
-        keep_measured_region(ml);
-        ml->stun_primary_ip = 0;    /* use this region's STUN server, too */
-        ml_stun_resolve_servers(ml);
+    ml->derp_measured_ms = ml_get_time_ms();
+    uint16_t region = ml_netcheck_nearest(ml, 0);
+    if (region) set_measured_region(ml, region);
+}
+
+/* Measure again while connected. True: we have a new home region, which the
+ * control plane has to be told. */
+static bool review_home_region(microlink_t *ml, uint64_t now) {
+    if (ML_DERP_REGION != 0 || ml->derp_region_count == 0 ||
+        now - ml->derp_measured_ms < ML_DERP_MEASURE_MS) {
+        return false;
     }
+    ml->derp_measured_ms = now;
+    uint16_t region = ml_netcheck_nearest(ml, ml->derp_home_region);
+    if (region == 0 || region == ml->derp_home_region) {
+        ml->derp_better_region = 0;
+        return false;
+    }
+    if (region != ml->derp_better_region) {
+        ml->derp_better_region = region;    /* once can be chance */
+        return false;
+    }
+    ESP_LOGI(TAG, "Home DERP region: %u -> %u", ml->derp_home_region, region);
+    set_measured_region(ml, region);
+    return true;
 }
 
 void ml_derp_map_parse(microlink_t *ml, const cJSON *derp_map) {
@@ -3337,6 +3364,13 @@ void ml_coord_task(void *arg) {
                     ESP_LOGW(TAG, "Control plane watchdog timeout");
                     state = COORD_RECONNECTING;
                     break;
+                }
+
+                if (review_home_region(ml, now)) {
+                    /* Peers learn it from the control plane; those with a
+                     * direct path do not notice the change. */
+                    do_send_endpoint_update(ml, &noise);
+                    xEventGroupSetBits(ml->events, ML_EVT_DERP_RECONNECT);
                 }
 
                 /* Check for STUN response in queue (IPv4 or IPv6) */

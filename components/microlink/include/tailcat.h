@@ -60,6 +60,7 @@ typedef struct {
     tailcat_state_t state;
     uint16_t region;            /* 0: not chosen yet. Save it in the identity */
     char region_name[24];
+    uint32_t latency_ms;        /* round trip to the relay, 0: not measured yet */
     char address[TAILCAT_ADDRESS_MAX];  /* empty until the region is chosen. SECRET */
     int clients;                /* with a WireGuard session */
     int direct;                 /* of them, without the relay in between */

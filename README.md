@@ -66,7 +66,8 @@ control plane over TLS (PR #22).
 - No Tailscale SSH, Taildrop, MagicDNS server or HTTPS certificates.
   (`microlink_resolve()` looks a peer name up in the local peer list.)
 - The DERP home region is set by hand by default (`CONFIG_ML_DERP_REGION`, 9 = Dallas). Set it to
-  0 to measure all regions at startup and take the fastest one.
+  0 to measure all regions at startup and every 5 minutes, and take the fastest one. A tailcat
+  address names its relay, so there the choice is made once, for a new identity.
 - Peer table size is `CONFIG_ML_MAX_PEERS` (default 16, max 64; above 16, also raise
   `CONFIG_WIREGUARD_MAX_PEERS` to at least the same value). On a larger tailnet, extra peers
   are not tracked; use the priority peer or the allowlist to make sure the ones you need are.

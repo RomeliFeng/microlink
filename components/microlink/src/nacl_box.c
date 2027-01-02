@@ -10,6 +10,7 @@
 #include "x25519.h"
 #include <string.h>
 #include <stdbool.h>
+#include "esp_attr.h"
 #include "freertos/FreeRTOS.h"
 
 /* ============================================================================
@@ -458,7 +459,7 @@ int nacl_box_beforenm(uint8_t *shared_key,
 
 #define NACL_SHARED_CACHE_SLOTS 24
 
-static struct {
+EXT_RAM_BSS_ATTR static struct {
     uint8_t peer_pk[32];
     uint8_t shared_key[32];
     bool    valid;

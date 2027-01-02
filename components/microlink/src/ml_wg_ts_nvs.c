@@ -33,6 +33,7 @@
  */
 
 #include "microlink_internal.h"
+#include "esp_attr.h"
 #include "esp_log.h"
 #include "esp_system.h"
 #include "nvs.h"
@@ -66,7 +67,7 @@ typedef struct __attribute__((packed)) {
 static nvs_handle_t s_nvs = 0;
 static bool s_initialized = false;
 static const microlink_t *s_owner = NULL;  /* Instance whose wg_mgr may poll */
-static wg_ts_entry_t s_entries[WG_TS_MAX_ENTRIES];
+EXT_RAM_BSS_ATTR static wg_ts_entry_t s_entries[WG_TS_MAX_ENTRIES];
 static int s_count = 0;
 static bool s_table_dirty = false;      /* RAM table newer than flash */
 static bool s_flushed = false;          /* First write after boot goes out immediately */

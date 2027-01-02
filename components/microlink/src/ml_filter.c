@@ -10,6 +10,7 @@
 #ifdef ESP_PLATFORM
 #include "sdkconfig.h"
 #include "lwip/ip6_addr.h"
+#include "esp_attr.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -23,6 +24,7 @@ static SemaphoreHandle_t s_lock;
 #define F_LOGD(...) ESP_LOGD(TAG, __VA_ARGS__)
 #else
 #include <arpa/inet.h>
+#define EXT_RAM_BSS_ATTR
 #define FLT_LOCK()   do { } while (0)
 #define FLT_UNLOCK() do { } while (0)
 #define F_LOGE(...) do { } while (0)
@@ -72,9 +74,9 @@ typedef struct {
 } flow_t;
 
 static ml_filter_mode_t s_mode = ML_FILTER_MODE_OFF;
-static set_t   s_sets[MAX_SETS];
+EXT_RAM_BSS_ATTR static set_t   s_sets[MAX_SETS];
 static bool    s_configured;
-static flow_t  s_flows[FLOW_SLOTS];
+EXT_RAM_BSS_ATTR static flow_t  s_flows[FLOW_SLOTS];
 static ml_filter_stats_t s_stats;
 static uint32_t   s_self_ip;                    /* 0 = not known yet */
 static ml_route_t s_local_routes[ML_MAX_ROUTES];
@@ -82,7 +84,7 @@ static int        s_nlocal_routes;
 static uint8_t    s_self6[16];
 static bool       s_self6_set;                  /* false: no IPv6 accepted at all */
 static bool       s_exit6;                      /* forward IPv6 to the internet (exit node) */
-static ml_route6_t s_local_routes6[ML_MAX_ROUTES];
+EXT_RAM_BSS_ATTR static ml_route6_t s_local_routes6[ML_MAX_ROUTES];
 static int        s_nlocal_routes6;
 
 /* ------------------------------------------------------------------------ */

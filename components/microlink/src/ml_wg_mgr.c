@@ -108,7 +108,7 @@ typedef struct {
  * ML_DISCO_PING_TIMEOUT_MS. When the table is full the oldest probe is
  * evicted (see disco_build_ping). */
 #define MAX_PENDING_PROBES ((ML_MAX_PEERS * 4) > 64 ? (ML_MAX_PEERS * 4) : 64)
-static disco_probe_t pending_probes[MAX_PENDING_PROBES];
+EXT_RAM_BSS_ATTR static disco_probe_t pending_probes[MAX_PENDING_PROBES];
 static uint32_t s_disco_round;
 
 /* Zero: a tailcat client that has come back after our restart and is only

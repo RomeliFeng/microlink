@@ -42,8 +42,8 @@ Five FreeRTOS tasks communicating via queues — no shared mutable state, no mut
 |------|------|----------|-------|------|
 | `net_io` | 0 | 7 | 8KB | `select()` loop — unified socket dispatch |
 | `derp_tx` | 0 | 5 | 14KB | Sole TLS writer for DERP relay |
-| `coord` | 1 | 5 | 12KB | Control plane: Noise handshake, HTTP/2, registration |
-| `wg_mgr` | 1 | 7 | 8KB | WireGuard + DISCO + STUN + peer management |
+| `coord` | `ML_APP_CORE` (1) | 5 | 12KB | Control plane: Noise handshake, HTTP/2, registration |
+| `wg_mgr` | `ML_APP_CORE` (1) | 7 | 8KB | WireGuard + DISCO + STUN + peer management |
 
 **IPC**: Queues only. Each task owns its data exclusively. No blocking cross-task calls.
 

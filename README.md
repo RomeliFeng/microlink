@@ -240,6 +240,7 @@ override the Kconfig defaults at runtime.
 | `ML_WG_TS_FLUSH_INTERVAL_S` | 120 | Minimum seconds between those writes (10–86400). Pending values are also written on `esp_restart()` and `microlink_stop()`; a panic or power loss can lose up to this much. Raise it to cut flash wear on large tailnets. |
 | `ML_H2_BUFFER_SIZE_KB` / `ML_JSON_BUFFER_SIZE_KB` | 512 / 512 | Map-response buffers (PSRAM if present). Lower on boards without PSRAM. |
 | `ML_ZERO_COPY_WG` | n | High-throughput receive path on a raw lwIP PCB (contributed by dj-oyu). |
+| `ML_APP_CORE` | 1 | Core of the control plane, WireGuard and UDP receive tasks. |
 | `ML_UDP_RX_TASK_PRIO` | 7 | UDP callback task priority. |
 | `ML_SUBNET_ROUTER` / `ML_ADVERTISE_ROUTES` | n / "" | Subnet router and exit node; turns on lwIP IP forwarding and NAPT. |
 | `ML_OTA_ROLLBACK` / `ML_OTA_CONFIRM_TIMEOUT_S` | y / 300 | With bootloader rollback: keep an OTA update only once it connects. |

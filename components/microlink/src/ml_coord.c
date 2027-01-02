@@ -4,7 +4,7 @@
  *
  * Owns ALL Noise protocol state (keys, nonces) exclusively.
  * Handles registration, MapResponse parsing, endpoint updates.
- * Runs as a state machine on Core 1.
+ * Runs as a state machine on the core set by CONFIG_ML_APP_CORE.
  *
  * Protocol flow:
  *   1. DNS resolve controlplane.tailscale.com

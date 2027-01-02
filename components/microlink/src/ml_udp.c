@@ -408,7 +408,7 @@ microlink_udp_socket_t *microlink_udp_create(microlink_t *ml, uint16_t local_por
 
     /* Start the RX task before the PCB exists, so udp_recv_cb always has a
      * task to notify. It idles until the first notification.
-     * Runs on Core 1 (Core 0 on single-core chips) at ML_TASK_UDP_RX_PRIO
+     * Runs on ML_TASK_APP_CORE (Kconfig ML_APP_CORE) at ML_TASK_UDP_RX_PRIO
      * (Kconfig ML_UDP_RX_TASK_PRIO) - see microlink_internal.h. */
     if (xTaskCreatePinnedToCore(udp_rx_task, "ml_udp_rx", UDP_RX_TASK_STACK, sock,
                                 ML_TASK_UDP_RX_PRIO, &sock->rx_task,

@@ -8,8 +8,8 @@
  * Tasks:
  *   net_io   (Core 0, pri 6)  - Unified select() on all sockets
  *   derp_tx  (Core 0, pri 7)  - Sole DERP TLS writer
- *   coord    (Core 1, pri 5)  - Control plane (Noise, HTTP/2, registration)
- *   wg_mgr   (Core 1, pri 7)  - WireGuard + DISCO + peer management
+ *   coord    (CONFIG_ML_APP_CORE, pri 5)  - Control plane (Noise, HTTP/2, registration)
+ *   wg_mgr   (CONFIG_ML_APP_CORE, pri 7)  - WireGuard + DISCO + peer management
  *   app      (unpinned, pri 3) - User application (external, not ours)
  */
 
@@ -53,14 +53,10 @@ extern "C" {
  * ========================================================================== */
 
 /* Task configuration */
-/* Tasks that prefer the second core fall back to Core 0 on single-core
- * targets (ESP32-C3/C6/H2, or CONFIG_FREERTOS_UNICORE); pinning to Core 1
- * there fails an assert in xTaskCreatePinnedToCore. */
-#ifdef CONFIG_FREERTOS_UNICORE
-#define ML_TASK_APP_CORE        0
-#else
-#define ML_TASK_APP_CORE        1
-#endif
+/* The coord, wg_mgr and UDP receive tasks. Kconfig allows only Core 0 on
+ * single-core targets: pinning to Core 1 there fails an assert in
+ * xTaskCreatePinnedToCore. */
+#define ML_TASK_APP_CORE        CONFIG_ML_APP_CORE
 
 #define ML_TASK_NET_IO_STACK    (8 * 1024)
 #define ML_TASK_NET_IO_PRIO     7

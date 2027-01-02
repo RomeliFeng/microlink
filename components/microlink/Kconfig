@@ -316,6 +316,18 @@ menu "MicroLink V2 Configuration"
         default 300
         range 30 3600
 
+    config ML_APP_CORE
+        int "Core of the control plane, WireGuard and UDP receive tasks"
+        range 0 0 if FREERTOS_UNICORE
+        range 0 1
+        default 0 if FREERTOS_UNICORE
+        default 1
+        help
+            These tasks run at priorities 5 and 7. A WireGuard handshake keeps
+            the core busy for tens of milliseconds at a time. Set this to 0
+            when core 1 has tasks of yours that must not wait that long. The
+            network I/O and DERP tasks are always on core 0.
+
     config ML_UDP_RX_TASK_PRIO
         int "UDP socket receive task priority"
         default 7

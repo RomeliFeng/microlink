@@ -2833,7 +2833,7 @@ static void disco_periodic_probes(microlink_t *ml) {
     for (int n = 0; n < ml->peer_count; n++) {
         /* Per-peer yield. On a large tailnet the full disco loop can run
          * 50-170ms back-to-back with no yield point, starving other
-         * same-core tasks (wg_mgr shares core 1 with coord, per CLAUDE.md's
+         * same-core tasks (wg_mgr shares its core with coord, per CLAUDE.md's
          * task table) long enough to trip watchdogs on real hardware. A
          * 1-tick yield between peers gives them scheduler time without
          * measurably affecting DISCO cadence — the loop still completes
